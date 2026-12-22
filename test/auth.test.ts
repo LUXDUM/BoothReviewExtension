@@ -3,6 +3,7 @@ import {
   buildLoginUrl,
   isSessionExpired,
   isValidSession,
+  normalizeSession,
   parseAuthRedirect,
   type AuthSession,
 } from "../src/core/auth.js";
@@ -12,10 +13,9 @@ const session: AuthSession = {
   expiresAt: "2027-01-01T00:00:00.000Z",
   user: {
     id: 1,
-    discordId: "123456789",
-    username: "luxdum",
     displayName: "たかだん",
     avatarUrl: null,
+    customDisplayName: null,
   },
 };
 
@@ -88,7 +88,12 @@ describe("isValidSession / isSessionExpired", () => {
 
   it("rejects missing token, user fields, and bad expiry", () => {
     expect(isValidSession({ ...session, token: "" })).toBe(false);
-    expect(isValidSession({ ...session, user: { ...session.user, username: 1 } })).toBe(false);
+    expect(
+      isValidSession({ ...session, user: { ...session.user, displayName: 1 } }),
+    ).toBe(false);
+    expect(
+      isValidSession({ ...session, user: { ...session.user, customDisplayName: 1 } }),
+    ).toBe(false);
     expect(isValidSession({ ...session, expiresAt: "not-a-date" })).toBe(false);
     expect(isValidSession(null)).toBe(false);
     expect(isValidSession("session")).toBe(false);
@@ -103,5 +108,28 @@ describe("isValidSession / isSessionExpired", () => {
     expect(
       isSessionExpired({ ...session, expiresAt: "2026-12-21T23:59:59.000Z" }, now),
     ).toBe(true);
+  });
+});
+
+describe("normalizeSession", () => {
+  it("strips fields outside the current contract and defaults customDisplayName", () => {
+    const legacy = {
+      token: "token-value",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      user: { id: 1, displayName: "たかだん", avatarUrl: null, legacyField: "x" },
+    };
+    expect(normalizeSession(legacy)).toEqual({
+      token: "token-value",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      user: { id: 1, displayName: "たかだん", avatarUrl: null, customDisplayName: null },
+    });
+  });
+
+  it("keeps a custom display name", () => {
+    const custom = {
+      ...session,
+      user: { ...session.user, displayName: "表示名", customDisplayName: "表示名" },
+    };
+    expect(normalizeSession(custom)?.user.customDisplayName).toBe("表示名");
   });
 });

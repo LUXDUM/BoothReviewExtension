@@ -51,9 +51,15 @@ export function findMountAnchor(doc: Document): Element | null {
 
 /**
  * BOOTH ショップのサブドメインを抽出する (例: nico25.booth.pm → "nico25")。
- * www.booth.pm はショップではない。アイテムページでもサブドメインはショップ名なので
+ * www や accounts などの予約サブドメインはショップではない。アイテムページでもサブドメインはショップ名なので
  * 投稿時の紐付け (POST /items/:id/reviews の shop) にそのまま使える。
  */
+/**
+ * BOOTH 本体が使う予約サブドメイン。ショップではないので除外する。
+ * accounts: ライブラリ・注文履歴 / manage: ショップ管理 / asset: 静的ファイル配信
+ */
+const RESERVED_SUBDOMAINS: ReadonlySet<string> = new Set(["www", "accounts", "manage", "asset"]);
+
 export function extractShopFromUrl(url: string): string | null {
   let u: URL;
   try {
@@ -65,7 +71,7 @@ export function extractShopFromUrl(url: string): string | null {
   if (!u.hostname.endsWith("booth.pm")) return null;
   const suffix = ".booth.pm";
   const sub = u.hostname.slice(0, -suffix.length);
-  if (!sub || sub.includes(".") || sub === "www") return null;
+  if (!sub || sub.includes(".") || RESERVED_SUBDOMAINS.has(sub)) return null;
   if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(sub)) return null;
   return sub;
 }

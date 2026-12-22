@@ -1,16 +1,21 @@
+import { buildMultipartPayload } from "../shared/multipart";
 import type {
   ApiErrorResponse,
   ApiMeResponse,
   ApiMineResponse,
   ApiRatingsResponse,
+  ApiReactionsResponse,
   ApiRequestMessage,
   ApiResponseMessage,
   ApiReviewsResponse,
   ApiSummaryResponse,
+  ApiUpdateMeResponse,
   ApiUser,
   AuthRequestMessage,
   AuthResponseMessage,
   ExtensionRequestMessage,
+  MultipartPayload,
+  ReviewSort,
 } from "../shared/types";
 
 /**
@@ -36,6 +41,8 @@ type ChromeLike = { runtime?: ChromeRuntime };
 
 /** 停滞時に「読み込み中のまま」にならないよう、一定時間でタイムアウトさせる */
 const CALL_TIMEOUT_MS = 20_000;
+/** 画像付き投稿はアップロードに時間がかかるため長めにする */
+const UPLOAD_TIMEOUT_MS = 60_000;
 /** ログインはユーザーの操作待ちを含むため長めにする */
 const LOGIN_TIMEOUT_MS = 5 * 60_000;
 
@@ -52,7 +59,7 @@ function runtimeApi(): ChromeRuntime {
 export function apiCall<T>(
   method: ApiRequestMessage["method"],
   path: string,
-  opts: { body?: unknown } = {},
+  opts: { body?: unknown; multipart?: MultipartPayload } = {},
 ): Promise<ApiResult<T>> {
   const requestId = crypto.randomUUID();
   const runtime = runtimeApi();
@@ -65,14 +72,21 @@ export function apiCall<T>(
         status: 0,
         message: "バックグラウンド応答なし (拡張を再読込してください: chrome://extensions の更新ボタン)",
       });
-    }, CALL_TIMEOUT_MS);
+    }, opts.multipart?.file ? UPLOAD_TIMEOUT_MS : CALL_TIMEOUT_MS);
     const finish = (r: ApiResult<T>): void => {
       clearTimeout(timer);
       resolve(r);
     };
     try {
       runtime.sendMessage(
-        { type: "api-request", requestId, method, path, body: opts.body },
+        {
+          type: "api-request",
+          requestId,
+          method,
+          path,
+          body: opts.body,
+          multipart: opts.multipart,
+        },
         (response) => {
           if (chrome.runtime.lastError) {
             finish({
@@ -200,10 +214,10 @@ export type MutationResult = ApiResult<
 >;
 
 export const api = {
-  list(itemId: number, page: number): Promise<ReviewListResult> {
+  list(itemId: number, page: number, sort: ReviewSort = "newest"): Promise<ReviewListResult> {
     return apiCall<ApiReviewsResponse>(
       "GET",
-      `/v1/items/${itemId}/reviews?page=${page}`,
+      `/v1/items/${itemId}/reviews?page=${page}&sort=${sort}`,
     );
   },
   summary(itemId: number): Promise<SummaryResult> {
@@ -228,27 +242,68 @@ export const api = {
   ratings(ids: number[]): Promise<ApiResult<ApiRatingsResponse>> {
     return apiCall<ApiRatingsResponse>("GET", `/v1/items/ratings?ids=${ids.join(",")}`);
   },
-  shopList(shop: string, page: number): Promise<ReviewListResult> {
-    return apiCall<ApiReviewsResponse>("GET", `/v1/shops/${shop}/reviews?page=${page}`);
+  shopList(shop: string, page: number, sort: ReviewSort = "newest"): Promise<ReviewListResult> {
+    return apiCall<ApiReviewsResponse>(
+      "GET",
+      `/v1/shops/${shop}/reviews?page=${page}&sort=${sort}`,
+    );
   },
-  post(
+  /** 表示名の変更。null / 空文字で Discord の名前に戻る */
+  updateDisplayName(displayName: string | null): Promise<ApiResult<ApiUpdateMeResponse>> {
+    return apiCall<ApiUpdateMeResponse>("PATCH", "/v1/me", { body: { displayName } });
+  },
+  /** リアクションのトグル (要ログイン)。応答はトグル後の集計 */
+  react(reviewId: number, emoji: string): Promise<ApiResult<ApiReactionsResponse>> {
+    return apiCall<ApiReactionsResponse>("POST", `/v1/reviews/${reviewId}/reactions`, {
+      body: { emoji },
+    });
+  },
+  /**
+   * レビュー投稿 (multipart/form-data)。
+   * 画像ファイルは base64 化して background へ渡し、background が FormData を再構成する。
+   */
+  async post(
     itemId: number,
-    rating: number,
-    body: string,
-    shop?: string | null,
+    input: {
+      rating: number;
+      body: string;
+      shop?: string | null;
+      image?: File | null;
+    },
   ): Promise<MutationResult> {
-    return apiCall("POST", `/v1/items/${itemId}/reviews`, {
-      body: { rating, body, ...(shop ? { shop } : {}) },
-    });
+    const fields: Record<string, string> = {
+      rating: String(input.rating),
+      body: input.body,
+    };
+    if (input.shop) fields.shop = input.shop;
+    const multipart = await buildMultipartPayload(
+      fields,
+      input.image ? { fieldName: "image", file: input.image } : null,
+    );
+    return apiCall("POST", `/v1/items/${itemId}/reviews`, { multipart });
   },
-  patch(
+  /** レビュー編集 (multipart/form-data)。removeImage で添付画像を削除する */
+  async patch(
     reviewId: number,
-    patch: { rating?: number; body?: string },
-    shop?: string | null,
+    input: {
+      rating: number;
+      body: string;
+      shop?: string | null;
+      image?: File | null;
+      removeImage?: boolean;
+    },
   ): Promise<MutationResult> {
-    return apiCall("PATCH", `/v1/reviews/${reviewId}`, {
-      body: { ...patch, ...(shop ? { shop } : {}) },
-    });
+    const fields: Record<string, string> = {
+      rating: String(input.rating),
+      body: input.body,
+    };
+    if (input.shop) fields.shop = input.shop;
+    if (input.removeImage && !input.image) fields.removeImage = "true";
+    const multipart = await buildMultipartPayload(
+      fields,
+      input.image ? { fieldName: "image", file: input.image } : null,
+    );
+    return apiCall("PATCH", `/v1/reviews/${reviewId}`, { multipart });
   },
   remove(reviewId: number): Promise<MutationResult> {
     return apiCall("DELETE", `/v1/reviews/${reviewId}`);

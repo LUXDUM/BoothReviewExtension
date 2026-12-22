@@ -1,14 +1,23 @@
-import type { ApiReview, ApiUser } from "../shared/types";
+import type { ApiReaction, ApiReview, ApiUser, ReviewSort } from "../shared/types";
 import { getCurrentUser } from "../core/auth";
+import {
+  IMAGE_ACCEPT_ATTR,
+  formatBytes,
+  prepareImageFile,
+  type PreparedImage,
+} from "../core/image";
+import { isValidReviewBody, resolveImageUrl, validateDisplayNameInput } from "../core/review";
 import { api, authLogin, authLogout, type MutationResult } from "./api";
+import { buildReactionRow } from "./reactions";
 import { buildStars } from "./stars";
 
 /**
  * BOOTH ページに差し込むレビューパネル。
  * - Shadow DOM で BOOTH 側 CSS との干渉を隔離する
  * - レビュー本文は textContent で表示し、HTML として解釈しない (XSS対策)
- * - 投稿・編集・削除・通報は Discord ログイン必須。未ログインは閲覧のみ
+ * - 投稿・編集・削除・通報・リアクションは Discord ログイン必須。未ログインは閲覧のみ
  * - ヘッダーのユーザー表示からプロフィール画面 (パネル内ビュー) へ遷移する
+ * - 添付画像は上限超過時に自動圧縮してから multipart で送る
  */
 
 export type PanelHandle = { destroy(): void };
@@ -28,12 +37,20 @@ type MountDeps = {
   getShop?: () => string | null;
 };
 
+const SORT_OPTIONS: { value: ReviewSort; label: string }[] = [
+  { value: "newest", label: "新しい順" },
+  { value: "rating_desc", label: "評価が高い順" },
+  { value: "rating_asc", label: "評価が低い順" },
+];
+
 export function mountPanel(deps: MountDeps): PanelHandle {
   const { shadowRoot, itemId, mode = "item", shop = null, getShop } = deps;
   const isShop = mode === "shop" && shop !== null;
 
   let page = 1;
   let totalPages = 1;
+  let sort: ReviewSort = "newest";
+  let currentReviews: ApiReview[] = [];
   let mine: ApiReview | null = null;
   /** ログイン中ユーザー (未ログイン・期限切れは null) */
   let currentUser: ApiUser | null = null;
@@ -44,6 +61,16 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   let editing = false;
   let destroyed = false;
   let selectedRating = 0;
+  /** 入力中の本文。再描画 (画像圧縮完了・再取得等) で消えないよう保持する */
+  let draftBody: string | null = null;
+  // 添付画像の状態
+  let preparedImage: PreparedImage | null = null;
+  let imagePreviewUrl: string | null = null;
+  let imageError: string | null = null;
+  let imageProcessing = false;
+  let imageProcessSeq = 0;
+  /** 編集時に既存画像を削除するか */
+  let removeExistingImage = false;
 
   const el: CreateEl = (tag, cls, text) => {
     const node = document.createElement(tag);
@@ -84,17 +111,37 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   const mainArea = el("div", "br-main");
   const profileArea = el("div", "br-profile");
   profileArea.hidden = true;
+  const toolbar = el("div", "br-toolbar");
   const summaryLine = el("div", "br-summary", "レビューを読み込み中…");
+  const sortWrap = el("label", "br-sort");
+  sortWrap.append(el("span", "br-sort-label", "並び替え"));
+  const sortSelect = document.createElement("select");
+  sortSelect.className = "br-select";
+  sortSelect.setAttribute("aria-label", "レビューの並び替え");
+  for (const option of SORT_OPTIONS) {
+    const opt = document.createElement("option");
+    opt.value = option.value;
+    opt.textContent = option.label;
+    sortSelect.append(opt);
+  }
+  sortSelect.value = sort;
+  sortSelect.addEventListener("change", () => {
+    sort = sortSelect.value as ReviewSort;
+    page = 1;
+    void refresh({ reloadMine: false });
+  });
+  sortWrap.append(sortSelect);
+  toolbar.append(summaryLine, sortWrap);
   const list = el("ol", "br-list") as HTMLOListElement;
   const moreWrap = el("div", "br-more");
   const formArea = el("div", "br-form");
-  const statusArea = el("div", "br-status");
+  const statusArea = el("div", "br-status-area");
 
   if (isShop) {
     // ショップページでは「どの商品へのレビューか」が文脈としてないため投稿フォームは出さない
-    mainArea.append(summaryLine, list, moreWrap);
+    mainArea.append(toolbar, list, moreWrap);
   } else {
-    mainArea.append(summaryLine, list, moreWrap, formArea);
+    mainArea.append(toolbar, list, moreWrap, formArea);
   }
   root.append(authArea, mainArea, profileArea, statusArea);
   shadowRoot.append(styleNode, root);
@@ -132,7 +179,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       const note = el(
         "span",
         "br-auth-note",
-        "未ログインのため閲覧のみです。投稿・通報には Discord ログインが必要です。",
+        "未ログインのため閲覧のみです。投稿・通報・リアクションには Discord ログインが必要です。",
       );
       const loginBtn = btn("br-button br-login-btn", "Discordでログイン");
       loginBtn.addEventListener("click", () => void doLogin(loginBtn));
@@ -224,6 +271,85 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     await renderProfile();
   }
 
+  /** 表示名の編集欄 (プロフィール画面) */
+  function buildDisplayNameEditor(user: ApiUser, nameEl: HTMLElement): HTMLElement {
+    const wrap = el("div", "br-name-editor");
+    const label = el("div", "br-field-label", "表示名");
+    const row = el("div", "br-name-row");
+    const input = document.createElement("input");
+    input.className = "br-input";
+    input.type = "text";
+    input.value = user.customDisplayName ?? "";
+    input.placeholder = user.customDisplayName ? "" : user.displayName;
+    input.setAttribute("aria-label", "表示名");
+    const saveBtn = btn("br-button", "保存する");
+    row.append(input, saveBtn);
+    const help = el(
+      "div",
+      "br-field-help",
+      "32文字まで。空にして保存すると、Discordの名前に戻ります。",
+    );
+    const status = el("div", "br-field-status");
+    wrap.append(label, row, help, status);
+
+    const save = async (): Promise<void> => {
+      const validation = validateDisplayNameInput(input.value);
+      if (!validation.ok) {
+        status.className = "br-field-status br-error";
+        status.textContent = validation.message;
+        return;
+      }
+      saveBtn.disabled = true;
+      input.disabled = true;
+      status.className = "br-field-status";
+      status.textContent = "保存しています…";
+      try {
+        const res = await api.updateDisplayName(validation.value);
+        if (!res.ok) {
+          if (res.status === 401) {
+            showReviews();
+            handleUnauthorized();
+            return;
+          }
+          status.className = "br-field-status br-error";
+          status.textContent = errorMessage(res);
+          return;
+        }
+        const updated = res.data.user;
+        currentUser = updated;
+        renderAuth();
+        nameEl.textContent = updated.displayName;
+        input.value = updated.customDisplayName ?? "";
+        input.placeholder = updated.customDisplayName ? "" : updated.displayName;
+        status.textContent = "表示名を保存しました";
+        // 一覧・自分のレビューに出ている自分の名前も即時更新する
+        profileArea
+          .querySelectorAll(".br-author-name")
+          .forEach((node) => (node.textContent = updated.displayName));
+        if (mine?.author) mine.author = { ...mine.author, displayName: updated.displayName };
+        let listChanged = false;
+        for (const review of currentReviews) {
+          if (mine && review.id === mine.id && review.author) {
+            review.author = { ...review.author, displayName: updated.displayName };
+            listChanged = true;
+          }
+        }
+        if (listChanged) renderList();
+      } catch (e) {
+        status.className = "br-field-status br-error";
+        status.textContent = asMessage(e);
+      } finally {
+        saveBtn.disabled = false;
+        input.disabled = false;
+      }
+    };
+    saveBtn.addEventListener("click", () => void save());
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") void save();
+    });
+    return wrap;
+  }
+
   async function renderProfile(): Promise<void> {
     if (view !== "profile" || !currentUser) return;
     const [meRes, reviewsRes] = await Promise.all([api.me(), api.myReviews(profilePage)]);
@@ -247,12 +373,8 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     const head = el("div", "br-profile-head");
     const img = avatarImg(user.avatarUrl, 48, user.displayName);
     if (img) head.append(img);
-    const names = el("div", "br-profile-names");
-    names.append(
-      el("div", "br-profile-name", user.displayName),
-      el("div", "br-profile-username", `@${user.username}`),
-    );
-    head.append(names);
+    const nameEl = el("div", "br-profile-name", user.displayName);
+    head.append(nameEl);
 
     const statsLine = el(
       "div",
@@ -262,7 +384,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
         : `レビュー ${stats.reviewCount}件 / 平均 ★ ${stats.averageRating ?? "-"}`,
     );
 
-    const logoutBtn = btn("br-button br-logout-btn", "ログアウト");
+    const logoutBtn = btn("br-button br-button-sub", "ログアウト");
     logoutBtn.addEventListener("click", async () => {
       logoutBtn.disabled = true;
       await authLogout();
@@ -291,7 +413,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
 
     const moreWrapProfile = el("div", "br-more");
     if (profilePage < profileTotalPages) {
-      const more = btn("br-button br-more-btn", "もっと見る");
+      const more = btn("br-button br-button-sub", "もっと見る");
       more.addEventListener("click", () => {
         profilePage += 1;
         void renderProfile();
@@ -303,6 +425,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       backBtn,
       head,
       statsLine,
+      buildDisplayNameEditor(user, nameEl),
       el("div", "br-profile-title", "自分のレビュー"),
       myList,
       moreWrapProfile,
@@ -329,18 +452,64 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     return reportBtn;
   }
 
+  /** リアクションのトグル。未ログインなら通報時と同じくログインへ誘導する */
+  async function toggleReaction(
+    review: ApiReview,
+    emoji: string,
+  ): Promise<ApiReaction[] | null> {
+    const wasLoggedIn = currentUser !== null;
+    if (!(await promptLogin("リアクション"))) return null;
+    clearStatus();
+    try {
+      const res = await api.react(review.id, emoji);
+      if (!res.ok) {
+        if (res.status === 401) {
+          handleUnauthorized();
+        } else {
+          setStatus(errorMessage(res), true);
+        }
+        return null;
+      }
+      review.reactions = res.data.reactions;
+      if (!wasLoggedIn) {
+        // ログイン直後は一覧が再描画済みのため、reacted 表示を合わせ直す
+        await refresh({ reloadMine: false });
+      }
+      return res.data.reactions;
+    } catch (e) {
+      setStatus(asMessage(e), true);
+      return null;
+    }
+  }
+
   function renderAuthor(review: ApiReview): HTMLElement {
     const wrap = el("span", "br-author");
     const author = review.author;
     if (!author) return wrap;
-    // 旧・匿名レビューは username / avatarUrl が null で名前のみ
     const img = avatarImg(author.avatarUrl, 20, author.displayName);
     if (img) wrap.append(img);
     wrap.append(el("span", "br-author-name", author.displayName));
-    if (author.username) {
-      wrap.append(el("span", "br-author-username", `@${author.username}`));
-    }
     return wrap;
+  }
+
+  /** 添付画像のサムネイル。クリックで新規タブに原寸表示 */
+  function renderReviewImage(review: ApiReview): HTMLElement | null {
+    const url = resolveImageUrl(review.imageUrl);
+    if (!url) return null;
+    const link = document.createElement("a");
+    link.className = "br-review-image-link";
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.setAttribute("aria-label", "添付画像を原寸で開く");
+    const img = document.createElement("img");
+    img.className = "br-review-image";
+    img.src = url;
+    img.alt = "レビューに添付された画像";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    link.append(img);
+    return link;
   }
 
   function renderReviewItem(
@@ -354,6 +523,10 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     head.append(el("time", "br-date", formatDate(review.createdAt)));
     // 本文は textContent のみ (innerHTML は使わない)
     const body = el("div", "br-body", review.body);
+    const image = renderReviewImage(review);
+    const reactions = buildReactionRow(review.reactions ?? [], (emoji) =>
+      toggleReaction(review, emoji),
+    );
     const foot = el("div", "br-item-foot");
 
     if (review.itemId !== undefined && (isShop || opts.own)) {
@@ -372,8 +545,14 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     if (!opts.own) {
       foot.append(createReportButton(review));
     }
-    li.append(head, body, foot);
+    li.append(head, body);
+    if (image) li.append(image);
+    li.append(reactions.element, foot);
     return li;
+  }
+
+  function renderList(): void {
+    list.replaceChildren(...currentReviews.map((r) => renderReviewItem(r)));
   }
 
   function handleMutation(res: MutationResult, successMessage: string): void {
@@ -420,18 +599,19 @@ export function mountPanel(deps: MountDeps): PanelHandle {
         : `★ ${average ?? "-"} (${count}件のレビュー)`;
 
     const listRes = isShop
-      ? await api.shopList(shop as string, page)
-      : await api.list(itemId, page);
+      ? await api.shopList(shop as string, page, sort)
+      : await api.list(itemId, page, sort);
     if (!listRes.ok) {
       setStatus(errorMessage(listRes), true);
       return;
     }
     totalPages = Math.max(1, listRes.data.totalPages);
-    list.replaceChildren(...listRes.data.reviews.map((r) => renderReviewItem(r)));
+    currentReviews = listRes.data.reviews;
+    renderList();
 
     moreWrap.replaceChildren();
     if (page < totalPages) {
-      const more = btn("br-button br-more-btn", "もっと見る");
+      const more = btn("br-button br-button-sub", "もっと見る");
       more.addEventListener("click", () => {
         page += 1;
         void refresh({ reloadMine: false });
@@ -466,6 +646,130 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   }
 
   // ---- post / edit form ----
+
+  function clearImageSelection(): void {
+    imageProcessSeq += 1;
+    preparedImage = null;
+    imageError = null;
+    imageProcessing = false;
+    if (imagePreviewUrl) {
+      URL.revokeObjectURL(imagePreviewUrl);
+      imagePreviewUrl = null;
+    }
+  }
+
+  async function handleImageFile(file: File): Promise<void> {
+    const seq = ++imageProcessSeq;
+    imageProcessing = true;
+    imageError = null;
+    preparedImage = null;
+    if (imagePreviewUrl) {
+      URL.revokeObjectURL(imagePreviewUrl);
+      imagePreviewUrl = null;
+    }
+    renderForm();
+    try {
+      // 上限超過・長辺過大の画像はここで自動圧縮される
+      const prepared = await prepareImageFile(file);
+      if (seq !== imageProcessSeq || destroyed) return;
+      preparedImage = prepared;
+      removeExistingImage = false;
+      imagePreviewUrl = URL.createObjectURL(prepared.file);
+    } catch (e) {
+      if (seq !== imageProcessSeq || destroyed) return;
+      imageError = asMessage(e);
+    } finally {
+      if (seq === imageProcessSeq && !destroyed) {
+        imageProcessing = false;
+        renderForm();
+      }
+    }
+  }
+
+  /** 画像添付エリア (選択・プレビュー・既存画像の差し替え/削除) */
+  function buildImageField(): HTMLElement {
+    const wrap = el("div", "br-image-field");
+    wrap.append(el("div", "br-field-label", "スクリーンショット（任意）"));
+
+    const input = document.createElement("input");
+    input.className = "br-file-input";
+    input.type = "file";
+    input.accept = IMAGE_ACCEPT_ATTR;
+    input.setAttribute("aria-label", "スクリーンショットを選ぶ");
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      if (file) void handleImageFile(file);
+    });
+    wrap.append(input);
+    wrap.append(
+      el(
+        "div",
+        "br-field-help",
+        "PNG・JPEG・WebP、1枚まで。5MBを超える画像や大きい画像は自動で圧縮します。",
+      ),
+    );
+
+    if (imageProcessing) {
+      wrap.append(el("div", "br-field-status", "画像を圧縮しています…"));
+    }
+    if (imageError) {
+      const error = el("div", "br-field-status br-error", imageError);
+      error.setAttribute("role", "alert");
+      wrap.append(error);
+    }
+
+    if (preparedImage && imagePreviewUrl) {
+      const previewWrap = el("div", "br-image-preview-wrap");
+      const img = document.createElement("img");
+      img.className = "br-image-preview";
+      img.src = imagePreviewUrl;
+      img.alt = "添付する画像のプレビュー";
+      const note = el(
+        "div",
+        "br-image-note",
+        preparedImage.compressed
+          ? `圧縮して添付します（${formatBytes(preparedImage.originalSize)} → ${formatBytes(preparedImage.file.size)}）`
+          : `添付します（${formatBytes(preparedImage.file.size)}）`,
+      );
+      const clearBtn = btn("br-link", "選択を解除");
+      clearBtn.addEventListener("click", () => {
+        clearImageSelection();
+        renderForm();
+      });
+      previewWrap.append(img, note, clearBtn);
+      wrap.append(previewWrap);
+    } else if (imageError) {
+      const clearBtn = btn("br-link", "選択を解除");
+      clearBtn.addEventListener("click", () => {
+        clearImageSelection();
+        renderForm();
+      });
+      wrap.append(clearBtn);
+    } else if (mine?.imageUrl) {
+      // 自分の既存レビュー: 現在の画像を表示し、差し替え (上の選択) と削除ができる
+      const existing = renderReviewImage(mine);
+      if (existing) wrap.append(existing);
+      if (removeExistingImage) {
+        const row = el("div", "br-image-note-row");
+        row.append(el("span", "br-image-note", "保存するとこの画像を削除します"));
+        const undoBtn = btn("br-link", "削除を取り消す");
+        undoBtn.addEventListener("click", () => {
+          removeExistingImage = false;
+          renderForm();
+        });
+        row.append(undoBtn);
+        wrap.append(row);
+      } else {
+        const removeBtn = btn("br-link", "画像を削除");
+        removeBtn.addEventListener("click", () => {
+          removeExistingImage = true;
+          renderForm();
+        });
+        wrap.append(removeBtn);
+      }
+    }
+    return wrap;
+  }
 
   function renderForm(): void {
     formArea.replaceChildren();
@@ -503,6 +807,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       starBtn.addEventListener("click", () => {
         selectedRating = r;
         paintStars();
+        updateSubmitState();
       });
       starsRow.append(starBtn);
     }
@@ -516,29 +821,36 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     const ratingLabel = el("span", "br-rating-label", selectedRating === 0 ? "評価を選択" : `${selectedRating}/5`);
 
     const textarea = el("textarea", "br-textarea") as HTMLTextAreaElement;
-    textarea.value = editing && mine ? mine.body : "";
+    textarea.value = draftBody ?? (editing && mine ? mine.body : "");
     textarea.rows = 4;
     textarea.maxLength = 2000;
-    textarea.placeholder = "レビュー本文 (10〜2000文字)";
+    textarea.placeholder = "レビュー本文（1〜2000文字）";
+    textarea.setAttribute("aria-label", "レビュー本文");
 
     const counter = el("div", "br-counter", `${textarea.value.length} 文字`);
     textarea.addEventListener("input", () => {
+      draftBody = textarea.value;
       counter.textContent = `${textarea.value.length} 文字`;
+      updateSubmitState();
     });
 
     const submit = btn("br-button br-submit", mine && !editing ? "更新する" : "投稿する");
-    submit.disabled = true;
-    function submitEnabled(rating: number, bodyValue: string): void {
-      submit.disabled = !(rating >= 1 && bodyValue.trim().length >= 10);
+    function updateSubmitState(): void {
+      submit.disabled = !(
+        selectedRating >= 1 &&
+        isValidReviewBody(textarea.value) &&
+        !imageProcessing &&
+        !imageError
+      );
     }
-
-    textarea.addEventListener("input", () => submitEnabled(selectedRating, textarea.value));
-    starsRow.addEventListener("click", () => submitEnabled(selectedRating, textarea.value));
 
     const cancelBtn = btn("br-link", "キャンセル");
     cancelBtn.addEventListener("click", () => {
       editing = false;
       selectedRating = 0;
+      draftBody = null;
+      removeExistingImage = false;
+      clearImageSelection();
       renderForm();
     });
 
@@ -550,7 +862,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     const disclaimer = el(
       "div",
       "br-disclaimer",
-      "このレビューは当拡張のサーバーにのみ保存されます (BOOTH へは送信しません)。投稿には Discord アカウントの表示名とアイコンが表示されます。",
+      "このレビューは当拡張のサーバーにのみ保存されます (BOOTH へは送信しません)。投稿には表示名とアイコンが表示されます。",
     );
 
     const actions = el("div", "br-actions");
@@ -559,19 +871,40 @@ export function mountPanel(deps: MountDeps): PanelHandle {
 
     submit.addEventListener("click", async () => {
       const body = textarea.value;
-      if (selectedRating < 1 || body.trim().length < 10) return;
+      if (selectedRating < 1 || !isValidReviewBody(body)) return;
+      if (imageProcessing || imageError) return;
       if (!(await promptLogin("投稿"))) return;
       submit.disabled = true;
       clearStatus();
       try {
-        if (editing && mine) {
-          const res = await api.patch(mine.id, { rating: selectedRating, body }, getShop?.() ?? null);
+        const image = preparedImage?.file ?? null;
+        // 既存レビューがある場合は編集・更新とも PATCH で送る
+        // (画像を指定しなければ現在の画像が残る)
+        const res = mine
+          ? await api.patch(mine.id, {
+              rating: selectedRating,
+              body,
+              shop: getShop?.() ?? null,
+              image,
+              removeImage: removeExistingImage,
+            })
+          : await api.post(itemId, {
+              rating: selectedRating,
+              body,
+              shop: getShop?.() ?? null,
+              image,
+            });
+        if (res.ok) {
           editing = false;
-          handleMutation(res, "レビューを更新しました");
-        } else {
-          const res = await api.post(itemId, selectedRating, body, getShop?.() ?? null);
-          handleMutation(res, mine ? "レビューを更新しました" : "レビューを投稿しました");
+          selectedRating = 0;
+          draftBody = null;
+          removeExistingImage = false;
+          clearImageSelection();
         }
+        handleMutation(
+          res,
+          editing || mine ? "レビューを更新しました" : "レビューを投稿しました",
+        );
       } catch (e) {
         submit.disabled = false;
         setStatus(asMessage(e), true);
@@ -586,6 +919,9 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       editBtn.addEventListener("click", () => {
         editing = true;
         selectedRating = mine!.rating;
+        draftBody = mine!.body;
+        removeExistingImage = false;
+        clearImageSelection();
         renderForm();
       });
       const deleteBtn = btn("br-link", "削除");
@@ -594,8 +930,13 @@ export function mountPanel(deps: MountDeps): PanelHandle {
         clearStatus();
         try {
           const res = await api.remove(mine!.id);
-          editing = false;
-          selectedRating = 0;
+          if (res.ok) {
+            editing = false;
+            selectedRating = 0;
+            draftBody = null;
+            removeExistingImage = false;
+            clearImageSelection();
+          }
           handleMutation(res, "レビューを削除しました");
         } catch (e) {
           setStatus(asMessage(e), true);
@@ -611,12 +952,13 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       ratingLabel,
       textarea,
       counter,
+      buildImageField(),
       actions,
       notice,
       disclaimer,
     );
     paintStars();
-    submitEnabled(selectedRating, textarea.value);
+    updateSubmitState();
   }
 
   void (async () => {
@@ -627,6 +969,10 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   return {
     destroy(): void {
       destroyed = true;
+      if (imagePreviewUrl) {
+        URL.revokeObjectURL(imagePreviewUrl);
+        imagePreviewUrl = null;
+      }
       if (shadowRoot.host.isConnected && shadowRoot.host.id === "boothreview-panel-host") {
         shadowRoot.host.remove();
       }
@@ -647,18 +993,35 @@ const PANEL_CSS = `
     padding: 12px;
     margin: 8px 0;
     display: block;
+    box-sizing: border-box;
   }
+  .br-root *, .br-root *::before, .br-root *::after { box-sizing: border-box; }
   .br-auth {
     display: flex;
     gap: 10px;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     border-bottom: 1px solid #eee;
     padding-bottom: 8px;
     margin-bottom: 8px;
   }
   .br-auth-note { color: #555; font-size: 13px; }
-  .br-login-btn { background: #5865f2; white-space: nowrap; }
+  .br-button {
+    background: #0074c8;
+    color: #fff;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 6px 14px;
+    cursor: pointer;
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .br-button:disabled { opacity: .45; cursor: default; }
+  .br-button-sub { background: #eee; color: #333; border-color: #ddd; }
+  .br-login-btn { background: #5865f2; }
   .br-user-btn {
     display: inline-flex;
     gap: 8px;
@@ -672,52 +1035,185 @@ const PANEL_CSS = `
     border-radius: 6px;
   }
   .br-user-btn:hover { background: #f0f0f0; }
-  .br-avatar { border-radius: 50%; object-fit: cover; vertical-align: middle; }
+  .br-avatar { border-radius: 50%; object-fit: cover; vertical-align: middle; flex: none; }
   .br-user-name { font-weight: 600; }
   .br-user-hint { color: #0074c8; font-size: 12px; }
-  .br-summary { font-weight: 600; margin-bottom: 8px; }
+  .br-toolbar {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .br-summary { font-weight: 600; }
+  .br-sort { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: #555; }
+  .br-select, .br-input {
+    font: inherit;
+    font-size: 13px;
+    color: #222;
+    background: #fff;
+    border: 1px solid #ccc;
+    border-radius: 6px;
+    padding: 5px 8px;
+  }
   .br-list { list-style: none; margin: 0; padding: 0; }
-  .br-item { border-top: 1px solid #eee; padding: 8px 0; }
+  .br-item { border-top: 1px solid #eee; padding: 10px 0; }
   .br-item:first-child { border-top: none; }
   .br-item-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .br-stars { color: #e8a013; letter-spacing: 2px; font-weight: 600; white-space: nowrap; }
   .br-date { color: #777; font-size: 12px; }
-  .br-author { display: inline-flex; gap: 6px; align-items: center; }
-  .br-author-name { font-weight: 600; font-size: 13px; }
-  .br-author-username { color: #999; font-size: 12px; }
-  .br-body { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
-  .br-item-foot { display: flex; justify-content: flex-end; gap: 12px; }
+  .br-author { display: inline-flex; gap: 6px; align-items: center; min-width: 0; }
+  .br-author-name { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+  .br-body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
+  .br-review-image-link { display: inline-block; margin: 4px 0; }
+  .br-review-image {
+    display: block;
+    max-width: min(240px, 100%);
+    max-height: 180px;
+    width: auto;
+    height: auto;
+    border: 1px solid #e0e0e0;
+    border-radius: 6px;
+    background: #fff;
+  }
+  .br-reactions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+  .br-reaction-chip, .br-reaction-add, .br-reaction-option {
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.4;
+    color: #333;
+    background: #fff;
+    border: 1px solid #ddd;
+    border-radius: 999px;
+    padding: 2px 10px;
+    cursor: pointer;
+  }
+  .br-reaction-add { padding: 2px 9px; color: #555; }
+  .br-reaction-chip:hover, .br-reaction-add:hover, .br-reaction-option:hover { background: #f0f0f0; }
+  .br-reaction-chip-on {
+    background: #e8f3fb;
+    border-color: #0074c8;
+    color: #005a9e;
+    font-weight: 600;
+  }
+  .br-reaction-chip-on:hover { background: #d9ecfa; }
+  .br-reaction-chip:disabled, .br-reaction-add:disabled, .br-reaction-option:disabled {
+    opacity: .5;
+    cursor: default;
+  }
+  .br-reaction-picker {
+    display: inline-flex;
+    gap: 4px;
+    align-items: center;
+    flex-wrap: wrap;
+    background: #fff;
+    border: 1px solid #ddd;
+    border-radius: 999px;
+    padding: 3px 6px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .08);
+  }
+  .br-reaction-option { border-color: transparent; padding: 2px 7px; font-size: 15px; }
+  .br-reaction-option.br-reaction-chip-on { border-color: #0074c8; }
+  .br-item-foot { display: flex; justify-content: flex-end; gap: 12px; align-items: center; }
   .br-form { margin-top: 10px; border-top: 1px solid #eee; padding-top: 10px; }
   .br-form-title { font-weight: 600; margin-bottom: 6px; }
   .br-form-note { color: #888; font-size: 12px; margin-left: 8px; font-weight: 400; }
   .br-login-note { color: #555; margin-bottom: 8px; }
-  .br-star-input { display: inline-flex; gap: 2px; }
+  .br-star-input { display: inline-flex; gap: 2px; vertical-align: middle; }
   .br-star { font-size: 20px; cursor: pointer; color: #bbb; background: none; border: none; padding: 0 2px; line-height: 1; }
   .br-star-on { color: #e8a013; }
   .br-rating-label { margin-left: 8px; font-size: 12px; color: #555; }
-  .br-textarea { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 6px; border: 1px solid #ccc; border-radius: 4px; font: inherit; resize: vertical; }
+  .br-textarea {
+    width: 100%;
+    margin-top: 6px;
+    padding: 6px 8px;
+    border: 1px solid #ccc;
+    border-radius: 6px;
+    font: inherit;
+    resize: vertical;
+    background: #fff;
+    color: #222;
+  }
   .br-counter { color: #888; font-size: 12px; text-align: right; }
-  .br-button { background: #0074c8; color: #fff; border: none; border-radius: 4px; padding: 6px 14px; cursor: pointer; font: inherit; }
-  .br-button:disabled { opacity: .45; cursor: default; }
+  .br-field-label { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
+  .br-field-help { color: #777; font-size: 12px; margin-top: 4px; }
+  .br-field-status { color: #555; font-size: 13px; margin-top: 6px; min-height: 1em; }
+  .br-field-status:empty { margin-top: 0; min-height: 0; }
+  .br-image-field {
+    margin-top: 8px;
+    padding: 10px;
+    background: #f5f5f5;
+    border: 1px solid #e8e8e8;
+    border-radius: 6px;
+  }
+  .br-file-input { font: inherit; font-size: 13px; max-width: 100%; }
+  .br-image-preview-wrap { margin-top: 8px; }
+  .br-image-preview {
+    display: block;
+    max-width: min(240px, 100%);
+    max-height: 180px;
+    width: auto;
+    height: auto;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    background: #fff;
+  }
+  .br-image-note { color: #555; font-size: 12px; margin-top: 4px; }
+  .br-image-note-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .br-more { text-align: center; margin: 6px 0; }
-  .br-more .br-more-btn { background: #eee; color: #333; }
-  .br-actions { display: flex; gap: 12px; align-items: center; margin-top: 6px; }
+  .br-actions { display: flex; gap: 12px; align-items: center; margin-top: 10px; }
   .br-notice, .br-disclaimer { color: #777; font-size: 12px; margin-top: 8px; }
   .br-disclaimer { margin-top: 4px; }
-  .br-mine-bar { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; background: #f0f6fb; border-radius: 6px; padding: 6px 8px; }
+  .br-mine-bar {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+    background: #f0f6fb;
+    border-radius: 6px;
+    padding: 6px 8px;
+  }
   .br-mine-label { font-size: 13px; }
-  .br-status { min-height: 18px; margin-top: 4px; }
+  .br-status-area { margin-top: 4px; }
+  .br-status { min-height: 18px; font-size: 13px; }
   .br-status.br-error, .br-error { color: #b3261e; }
-  .br-link { background: none; border: none; color: #0074c8; cursor: pointer; padding: 2px 4px; font: inherit; font-size: 13px; }
+  .br-link {
+    background: none;
+    border: none;
+    color: #0074c8;
+    cursor: pointer;
+    padding: 2px 4px;
+    font: inherit;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .br-link:hover { text-decoration: underline; }
   .br-item-link { color: #0074c8; font-size: 12px; text-decoration: none; }
   .br-item-link:hover { text-decoration: underline; }
   .br-profile-head { display: flex; gap: 12px; align-items: center; margin: 8px 0; }
-  .br-profile-name { font-weight: 700; font-size: 16px; }
-  .br-profile-username { color: #777; font-size: 13px; }
+  .br-profile-name { font-weight: 700; font-size: 16px; overflow-wrap: anywhere; }
   .br-profile-stats { color: #555; margin-bottom: 10px; }
+  .br-name-editor {
+    margin-bottom: 12px;
+    padding: 10px;
+    background: #f5f5f5;
+    border: 1px solid #e8e8e8;
+    border-radius: 6px;
+  }
+  .br-name-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .br-name-row .br-input { flex: 1 1 180px; min-width: 0; }
   .br-profile-title { font-weight: 600; border-top: 1px solid #eee; padding-top: 10px; }
-  .br-logout-btn { background: #eee; color: #333; margin-top: 10px; }
+  .br-profile .br-button-sub { margin-top: 10px; }
   .br-profile-loading { color: #777; }
+  .br-root :focus-visible { outline: 2px solid #0074c8; outline-offset: 1px; }
 `;
 
 export type BadgeHandle = { destroy(): void };

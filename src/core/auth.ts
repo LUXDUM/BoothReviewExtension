@@ -1,5 +1,6 @@
 import { API_ORIGIN } from "../shared/config";
 import type { ApiExchangeResponse, ApiUser } from "../shared/types";
+import { normalizeApiUser } from "./review";
 
 /**
  * Discord OAuth ログインとセッション管理。
@@ -63,15 +64,15 @@ export function isValidSession(value: unknown): value is AuthSession {
   const s = value as Partial<AuthSession>;
   if (typeof s.token !== "string" || s.token.length === 0) return false;
   if (typeof s.expiresAt !== "string" || Number.isNaN(Date.parse(s.expiresAt))) return false;
-  const user = s.user as Partial<ApiUser> | undefined;
-  if (!user || typeof user !== "object") return false;
-  return (
-    (typeof user.id === "number" || typeof user.id === "string") &&
-    typeof user.discordId === "string" &&
-    typeof user.username === "string" &&
-    typeof user.displayName === "string" &&
-    (typeof user.avatarUrl === "string" || user.avatarUrl === null)
-  );
+  return normalizeApiUser(s.user) !== null;
+}
+
+/** 保存済みセッション等を新契約の user 形に正規化して返す。不正なら null */
+export function normalizeSession(value: unknown): AuthSession | null {
+  if (!isValidSession(value)) return null;
+  const user = normalizeApiUser(value.user);
+  if (!user) return null;
+  return { token: value.token, user, expiresAt: value.expiresAt };
 }
 
 /** 期限切れ (expiresAt <= now) かどうか。不正な日時は期限切れ扱い */
@@ -129,8 +130,8 @@ export async function getSession(): Promise<AuthSession | null> {
   if (LEGACY_ANON_ID_KEY in got) {
     await storage.remove(LEGACY_ANON_ID_KEY);
   }
-  const session = got[SESSION_KEY];
-  if (!isValidSession(session)) return null;
+  const session = normalizeSession(got[SESSION_KEY]);
+  if (!session) return null;
   if (isSessionExpired(session)) {
     await storage.remove(SESSION_KEY);
     return null;
@@ -146,13 +147,26 @@ export async function getCurrentUser(): Promise<ApiUser | null> {
 
 export async function saveSession(session: AuthSession): Promise<void> {
   const storage = storageLocal();
-  await storage.set({ [SESSION_KEY]: session });
+  const normalized = normalizeSession(session) ?? session;
+  await storage.set({ [SESSION_KEY]: normalized });
   await storage.remove(LEGACY_ANON_ID_KEY);
 }
 
 export async function clearSession(): Promise<void> {
   const storage = storageLocal();
   await storage.remove([SESSION_KEY, LEGACY_ANON_ID_KEY]);
+}
+
+/**
+ * 保存中セッションの user 情報だけを差し替える (表示名変更・/v1/me 取得後の同期用)。
+ * セッションが無ければ何もしない。
+ */
+export async function updateSessionUser(user: ApiUser): Promise<void> {
+  const normalized = normalizeApiUser(user);
+  if (!normalized) return;
+  const session = await getSession().catch(() => null);
+  if (!session) return;
+  await saveSession({ ...session, user: normalized });
 }
 
 // ---- ログイン / ログアウト ----
@@ -186,12 +200,12 @@ export async function login(): Promise<AuthSession> {
   if (!res.ok || !data || typeof data.token !== "string" || !data.user) {
     throw new Error(`ログインに失敗しました (HTTP ${res.status})`);
   }
-  const session: AuthSession = {
+  const session = normalizeSession({
     token: data.token,
     user: data.user,
     expiresAt: data.expiresAt,
-  };
-  if (!isValidSession(session)) {
+  });
+  if (!session) {
     throw new Error("ログイン応答が不正です");
   }
   await saveSession(session);

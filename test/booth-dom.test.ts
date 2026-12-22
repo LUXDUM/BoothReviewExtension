@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { extractItemIdFromUrl, findMountAnchor } from "../src/core/booth-dom.js";
+import { extractItemIdFromUrl, extractShopFromUrl, findMountAnchor, isShopPage } from "../src/core/booth-dom.js";
 
 describe("extractItemIdFromUrl", () => {
   it("extracts from booth.pm direct language paths", () => {
@@ -41,5 +41,26 @@ describe("findMountAnchor", () => {
   it("falls back to null when nothing matches", () => {
     const doc = new Document();
     expect(findMountAnchor(doc)).toBeNull();
+  });
+});
+
+describe("extractShopFromUrl / isShopPage", () => {
+  it("extracts shop subdomains", () => {
+    expect(extractShopFromUrl("https://nico25.booth.pm/")).toBe("nico25");
+    expect(extractShopFromUrl("https://nico25.booth.pm/items/123")).toBe("nico25");
+    expect(isShopPage("https://nico25.booth.pm/")).toBe(true);
+    expect(isShopPage("https://nico25.booth.pm/items/123")).toBe(false);
+  });
+
+  it("excludes reserved subdomains used by BOOTH itself", () => {
+    for (const sub of ["www", "accounts", "manage", "asset"]) {
+      expect(extractShopFromUrl(`https://${sub}.booth.pm/`)).toBeNull();
+      expect(isShopPage(`https://${sub}.booth.pm/library`)).toBe(false);
+    }
+  });
+
+  it("returns null for the bare domain and foreign hosts", () => {
+    expect(extractShopFromUrl("https://booth.pm/")).toBeNull();
+    expect(extractShopFromUrl("https://example.com/")).toBeNull();
   });
 });

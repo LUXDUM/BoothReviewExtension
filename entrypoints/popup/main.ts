@@ -1,11 +1,28 @@
 import { API_ORIGIN } from "../../src/shared/config";
-import type { ApiMeResponse, ApiReview, ApiReviewsResponse, ApiUser } from "../../src/shared/types";
-import { clearSession, getSession, login, logout, type AuthSession } from "../../src/core/auth";
+import type {
+  ApiMeResponse,
+  ApiReaction,
+  ApiReactionsResponse,
+  ApiReview,
+  ApiReviewsResponse,
+  ApiUpdateMeResponse,
+  ApiUser,
+} from "../../src/shared/types";
+import {
+  clearSession,
+  getSession,
+  login,
+  logout,
+  saveSession,
+  type AuthSession,
+} from "../../src/core/auth";
+import { resolveImageUrl, validateDisplayNameInput } from "../../src/core/review";
+import { buildReactionRow } from "../../src/ui/reactions";
 
 /**
  * 拡張ポップアップ。
  * - 未ログイン: ログイン画面 (説明 + Discordでログインボタン)
- * - ログイン中: プロフィール画面 (アバター、表示名、@username、件数、自分のレビュー、ログアウト)
+ * - ログイン中: プロフィール画面 (アバター、表示名の編集、件数、自分のレビュー、ログアウト)
  * host_permissions があるため API へ直接 fetch する。ログイン自体は auth.ts を共用する。
  */
 
@@ -47,10 +64,18 @@ function formatDate(iso: string): string {
       });
 }
 
-async function fetchJson<T>(path: string): Promise<T> {
+async function fetchJson<T>(
+  path: string,
+  opts: { method?: string; body?: unknown } = {},
+): Promise<T> {
   if (!session) throw new Error("未ログインです");
   const res = await fetch(`${API_ORIGIN}${path}`, {
-    headers: { authorization: `Bearer ${session.token}` },
+    method: opts.method ?? "GET",
+    headers: {
+      authorization: `Bearer ${session.token}`,
+      ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     cache: "no-cache",
   });
   if (res.status === 401) {
@@ -58,10 +83,20 @@ async function fetchJson<T>(path: string): Promise<T> {
     session = null;
     throw new Error("ログインの有効期限が切れました。再度ログインしてください。");
   }
+  const data = (await res.json().catch(() => null)) as
+    | (T & { error?: { message?: string } })
+    | null;
   if (!res.ok) {
-    throw new Error(`APIエラー (HTTP ${res.status})`);
+    throw new Error(data?.error?.message ?? `APIエラー (HTTP ${res.status})`);
   }
-  return (await res.json()) as T;
+  return data as T;
+}
+
+/** 保存中セッションの user 情報を最新に同期する */
+async function syncSessionUser(user: ApiUser): Promise<void> {
+  if (!session) return;
+  session = { ...session, user };
+  await saveSession(session).catch(() => undefined);
 }
 
 // ---- ログイン画面 ----
@@ -71,9 +106,9 @@ function renderLogin(message?: string, isError = false): void {
   const note = el(
     "p",
     "note",
-    "レビューの閲覧はログインなしでできます。投稿・編集・通報には Discord ログインが必要です。投稿には Discord アカウントの表示名とアイコンが表示されます。",
+    "レビューの閲覧はログインなしでできます。投稿・編集・通報・リアクションには Discord ログインが必要です。投稿には表示名とアイコンが表示されます。",
   );
-  const loginBtn = btn("button login-button", "Discordでログイン");
+  const loginBtn = btn("button button-block login-button", "Discordでログイン");
   const status = el("div", isError ? "status error" : "status", message ?? "");
 
   loginBtn.addEventListener("click", async () => {
@@ -96,7 +131,71 @@ function renderLogin(message?: string, isError = false): void {
 
 // ---- プロフィール画面 ----
 
-function renderReviewItem(review: ApiReview): HTMLLIElement {
+/** 表示名の編集欄 */
+function buildDisplayNameEditor(user: ApiUser, nameEl: HTMLElement): HTMLElement {
+  const wrap = el("div", "name-editor");
+  const label = el("div", "field-label", "表示名");
+  const row = el("div", "name-row");
+  const input = document.createElement("input");
+  input.className = "input";
+  input.type = "text";
+  input.value = user.customDisplayName ?? "";
+  input.placeholder = user.customDisplayName ? "" : user.displayName;
+  input.setAttribute("aria-label", "表示名");
+  const saveBtn = btn("button", "保存する");
+  row.append(input, saveBtn);
+  const help = el(
+    "div",
+    "field-help",
+    "32文字まで。空にして保存すると、Discordの名前に戻ります。",
+  );
+  const status = el("div", "field-status");
+  wrap.append(label, row, help, status);
+
+  const save = async (): Promise<void> => {
+    const validation = validateDisplayNameInput(input.value);
+    if (!validation.ok) {
+      status.className = "field-status error";
+      status.textContent = validation.message;
+      return;
+    }
+    saveBtn.disabled = true;
+    input.disabled = true;
+    status.className = "field-status";
+    status.textContent = "保存しています…";
+    try {
+      const res = await fetchJson<ApiUpdateMeResponse>("/v1/me", {
+        method: "PATCH",
+        body: { displayName: validation.value },
+      });
+      await syncSessionUser(res.user);
+      nameEl.textContent = res.user.displayName;
+      input.value = res.user.customDisplayName ?? "";
+      input.placeholder = res.user.customDisplayName ? "" : res.user.displayName;
+      status.textContent = "表示名を保存しました";
+    } catch (e) {
+      if (!session) {
+        renderLogin(e instanceof Error ? e.message : String(e), true);
+        return;
+      }
+      status.className = "field-status error";
+      status.textContent = e instanceof Error ? e.message : String(e);
+    } finally {
+      saveBtn.disabled = false;
+      input.disabled = false;
+    }
+  };
+  saveBtn.addEventListener("click", () => void save());
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") void save();
+  });
+  return wrap;
+}
+
+function renderReviewItem(
+  review: ApiReview,
+  onError: (message: string) => void,
+): HTMLLIElement {
   const li = el("li", "review-item") as HTMLLIElement;
   const head = el("div", "review-head");
   head.append(
@@ -105,6 +204,47 @@ function renderReviewItem(review: ApiReview): HTMLLIElement {
   );
   const body = el("div", "body", review.body);
   li.append(head, body);
+
+  const imageUrl = resolveImageUrl(review.imageUrl);
+  if (imageUrl) {
+    const link = document.createElement("a");
+    link.className = "review-image-link";
+    link.href = imageUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.setAttribute("aria-label", "添付画像を原寸で開く");
+    const img = document.createElement("img");
+    img.className = "review-image";
+    img.src = imageUrl;
+    img.alt = "レビューに添付された画像";
+    img.loading = "lazy";
+    img.referrerPolicy = "no-referrer";
+    link.append(img);
+    li.append(link);
+  }
+
+  const reactions = buildReactionRow(
+    review.reactions ?? [],
+    async (emoji): Promise<ApiReaction[] | null> => {
+      try {
+        const res = await fetchJson<ApiReactionsResponse>(
+          `/v1/reviews/${review.id}/reactions`,
+          { method: "POST", body: { emoji } },
+        );
+        review.reactions = res.reactions;
+        return res.reactions;
+      } catch (e) {
+        if (!session) {
+          renderLogin(e instanceof Error ? e.message : String(e), true);
+        } else {
+          onError(e instanceof Error ? e.message : String(e));
+        }
+        return null;
+      }
+    },
+  );
+  li.append(reactions.element);
+
   if (review.itemId !== undefined) {
     const link = document.createElement("a");
     link.className = "item-link";
@@ -137,7 +277,7 @@ async function renderProfile(): Promise<void> {
   }
   totalPages = Math.max(1, reviews.totalPages);
   const user: ApiUser = me.user;
-  if (session) session = { ...session, user };
+  await syncSessionUser(user);
 
   const head = el("div", "profile-head");
   if (user.avatarUrl) {
@@ -150,12 +290,8 @@ async function renderProfile(): Promise<void> {
     img.referrerPolicy = "no-referrer";
     head.append(img);
   }
-  const names = el("div");
-  names.append(
-    el("div", "profile-name", user.displayName),
-    el("div", "profile-username", `@${user.username}`),
-  );
-  head.append(names);
+  const nameEl = el("div", "profile-name", user.displayName);
+  head.append(nameEl);
 
   const stats = el(
     "div",
@@ -165,16 +301,23 @@ async function renderProfile(): Promise<void> {
       : `レビュー ${me.stats.reviewCount}件 / 平均 ★ ${me.stats.averageRating ?? "-"}`,
   );
 
+  const status = el("div", "status error");
   const list = el("ol", "review-list") as HTMLOListElement;
   if (reviews.reviews.length === 0) {
     list.append(el("li", "review-item", "投稿したレビューはありません"));
   } else {
-    list.replaceChildren(...reviews.reviews.map(renderReviewItem));
+    list.replaceChildren(
+      ...reviews.reviews.map((review) =>
+        renderReviewItem(review, (message) => {
+          status.textContent = message;
+        }),
+      ),
+    );
   }
 
   const moreWrap = el("div", "more-wrap");
   if (page < totalPages) {
-    const more = btn("button more-button", "もっと見る");
+    const more = btn("button button-sub", "もっと見る");
     more.addEventListener("click", () => {
       page += 1;
       void renderProfile();
@@ -182,7 +325,7 @@ async function renderProfile(): Promise<void> {
     moreWrap.append(more);
   }
 
-  const logoutBtn = btn("button logout-button", "ログアウト");
+  const logoutBtn = btn("button button-block button-sub logout-button", "ログアウト");
   logoutBtn.addEventListener("click", async () => {
     logoutBtn.disabled = true;
     await logout();
@@ -194,7 +337,9 @@ async function renderProfile(): Promise<void> {
   app.replaceChildren(
     head,
     stats,
+    buildDisplayNameEditor(user, nameEl),
     el("div", "section-title", "自分のレビュー"),
+    status,
     list,
     moreWrap,
     logoutBtn,

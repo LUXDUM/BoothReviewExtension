@@ -1,22 +1,27 @@
 /** API DTO / メッセージ型の共有定義 */
 
-/** Discord OAuth でログインしたユーザー */
+/** Discord OAuth でログインしたユーザー (/v1/me・exchange の user) */
 export type ApiUser = {
   id: number | string;
-  discordId: string;
-  username: string;
+  /** 実際に表示される名前 (customDisplayName があればそれ、無ければ Discord の名前) */
+  displayName: string;
+  avatarUrl: string | null;
+  /** ユーザーが設定した表示名。未設定 (Discord の名前を使用) なら null */
+  customDisplayName: string | null;
+};
+
+/** 公開レビューの作者表示 */
+export type ApiAuthor = {
   displayName: string;
   avatarUrl: string | null;
 };
 
-/**
- * 公開レビューの作者表示。
- * 旧・匿名レビューは username / avatarUrl が null で、displayName のみ表示する。
- */
-export type ApiAuthor = {
-  displayName: string;
-  username: string | null;
-  avatarUrl: string | null;
+/** レビューへのリアクション集計。count > 0 のものだけが許可セット順で返る */
+export type ApiReaction = {
+  emoji: string;
+  count: number;
+  /** ログイン中ユーザーが付けているか (未ログイン時は false) */
+  reacted: boolean;
 };
 
 export type ApiReview = {
@@ -26,9 +31,15 @@ export type ApiReview = {
   itemId?: number;
   rating: number;
   body: string;
+  /** 添付画像の相対パス ("/v1/images/<reviewId>")。無ければ null */
+  imageUrl: string | null;
+  reactions: ApiReaction[];
   createdAt: string;
   updatedAt: string;
 };
+
+/** レビュー一覧の並び順 */
+export type ReviewSort = "newest" | "rating_desc" | "rating_asc";
 
 export type ApiReviewsResponse = {
   reviews: ApiReview[];
@@ -68,6 +79,16 @@ export type ApiMeResponse = {
   };
 };
 
+/** PATCH /v1/me の応答 */
+export type ApiUpdateMeResponse = {
+  user: ApiUser;
+};
+
+/** POST /v1/reviews/:id/reactions の応答 (トグル後の集計) */
+export type ApiReactionsResponse = {
+  reactions: ApiReaction[];
+};
+
 export type ApiErrorResponse = {
   error: {
     code: string;
@@ -76,13 +97,34 @@ export type ApiErrorResponse = {
   };
 };
 
+/**
+ * multipart/form-data を content script → background 間で受け渡すための直列化形式。
+ * chrome.runtime.sendMessage は FormData / File をそのまま運べないため、
+ * ファイルは base64 文字列にして送り、background 側で FormData を再構成する。
+ */
+export type MultipartFilePart = {
+  name: string;
+  filename: string;
+  contentType: string;
+  /** ファイル内容の base64 (data URL ではなく素の base64) */
+  dataBase64: string;
+};
+
+export type MultipartPayload = {
+  fields: Record<string, string>;
+  file?: MultipartFilePart;
+};
+
 /** Content Script → Service Worker のメッセージ型 */
 export type ApiRequestMessage = {
   type: "api-request";
   requestId: string;
   method: "GET" | "POST" | "PATCH" | "DELETE";
   path: string;
+  /** JSON ボディ (multipart 指定時は使わない) */
   body?: unknown;
+  /** multipart/form-data ボディ。指定時は body より優先する */
+  multipart?: MultipartPayload;
 };
 
 /** ログイン・ログアウトは Service Worker 側で identity API を使って処理する */
