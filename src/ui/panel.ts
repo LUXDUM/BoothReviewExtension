@@ -403,10 +403,11 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     const nameEl = el("div", "br-profile-name", user.displayName);
     head.append(nameEl);
 
-    const statsLine = el(
-      "div",
-      "br-profile-stats",
-      `レビュー ${stats.reviewCount}件 / 平均 ★ ${stats.averageRating ?? "-"}`,
+    const statsLine = el("div", "br-profile-stats");
+    statsLine.append(
+      el("span", "", `レビュー ${stats.reviewCount}件 / 平均 `),
+      buildStars(stats.averageRating, 14),
+      el("span", "", ` ${stats.averageRating?.toFixed(1) ?? "-"}`),
     );
 
     const logoutBtn = btn("br-button br-button-sub", "ログアウト");
@@ -678,8 +679,14 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       summaryLine.textContent = errorMessage(summaryRes);
     } else {
       const { count, average } = summaryRes.data;
-      summaryLine.textContent =
-        count === 0 ? "レビュー 0件" : `★ ${average ?? "-"} (${count}件)`;
+      if (count === 0) {
+        summaryLine.replaceChildren(buildStars(null, 16), el("span", "", " 0件"));
+      } else {
+        summaryLine.replaceChildren(
+          buildStars(average, 16),
+          el("span", "", ` ${average?.toFixed(1) ?? "-"} (${count}件)`),
+        );
+      }
     }
 
     moreWrap.replaceChildren();

@@ -1,4 +1,5 @@
 import { API_ORIGIN, PRIVACY_POLICY_URL } from "../../src/shared/config";
+import { buildStars } from "../../src/ui/stars";
 import type {
   ApiMeResponse,
   ApiReaction,
@@ -306,10 +307,11 @@ async function renderProfile(): Promise<void> {
   const nameEl = el("div", "profile-name", user.displayName);
   head.append(nameEl);
 
-  const stats = el(
-    "div",
-    "stats",
-    `レビュー ${me.stats.reviewCount}件 / 平均 ★ ${me.stats.averageRating ?? "-"}`,
+  const stats = el("div", "stats");
+  stats.append(
+    el("span", "", `レビュー ${me.stats.reviewCount}件 / 平均 `),
+    buildStars(me.stats.averageRating, 14),
+    el("span", "", ` ${me.stats.averageRating?.toFixed(1) ?? "-"}`),
   );
 
   const status = el("div", "status error");
