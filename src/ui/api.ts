@@ -1,16 +1,23 @@
 import type {
   ApiErrorResponse,
+  ApiMeResponse,
   ApiMineResponse,
   ApiRatingsResponse,
   ApiRequestMessage,
   ApiResponseMessage,
   ApiReviewsResponse,
   ApiSummaryResponse,
+  ApiUser,
+  AuthRequestMessage,
+  AuthResponseMessage,
+  ExtensionRequestMessage,
 } from "../shared/types";
 
 /**
  * Content script 側のAPIクライアント。
  * fetch は Service Worker (background) にメッセージで依頼するだけ。
+ * 認証トークンは background が保存済みセッションから自動で付けるため、
+ * ここでは匿名IDもトークンも扱わない。
  */
 
 export type ApiResult<T> =
@@ -19,7 +26,7 @@ export type ApiResult<T> =
 
 type ChromeRuntime = {
   sendMessage(
-    message: ApiRequestMessage,
+    message: ExtensionRequestMessage,
     callback: (response: unknown) => void,
   ): void;
   lastError?: { message?: string };
@@ -29,6 +36,8 @@ type ChromeLike = { runtime?: ChromeRuntime };
 
 /** 停滞時に「読み込み中のまま」にならないよう、一定時間でタイムアウトさせる */
 const CALL_TIMEOUT_MS = 20_000;
+/** ログインはユーザーの操作待ちを含むため長めにする */
+const LOGIN_TIMEOUT_MS = 5 * 60_000;
 
 function runtimeApi(): ChromeRuntime {
   const c = globalThis as unknown as ChromeLike & { chrome?: ChromeLike };
@@ -43,7 +52,7 @@ function runtimeApi(): ChromeRuntime {
 export function apiCall<T>(
   method: ApiRequestMessage["method"],
   path: string,
-  opts: { body?: unknown; anonId?: string } = {},
+  opts: { body?: unknown } = {},
 ): Promise<ApiResult<T>> {
   const requestId = crypto.randomUUID();
   const runtime = runtimeApi();
@@ -63,7 +72,7 @@ export function apiCall<T>(
     };
     try {
       runtime.sendMessage(
-        { type: "api-request", requestId, method, path, body: opts.body, anonId: opts.anonId },
+        { type: "api-request", requestId, method, path, body: opts.body },
         (response) => {
           if (chrome.runtime.lastError) {
             finish({
@@ -125,6 +134,62 @@ function errorOf(data: unknown): ApiErrorResponse["error"] | undefined {
   return undefined;
 }
 
+// ---- ログイン / ログアウト (background 経由) ----
+
+export type AuthResult =
+  | { ok: true; user: ApiUser }
+  | { ok: false; message: string };
+
+function authCall(type: AuthRequestMessage["type"]): Promise<AuthResult> {
+  const requestId = crypto.randomUUID();
+  const runtime = runtimeApi();
+  const timeoutMs = type === "auth-login" ? LOGIN_TIMEOUT_MS : CALL_TIMEOUT_MS;
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve({ ok: false, message: "バックグラウンド応答なし (拡張を再読込してください)" });
+    }, timeoutMs);
+    const finish = (r: AuthResult): void => {
+      clearTimeout(timer);
+      resolve(r);
+    };
+    try {
+      runtime.sendMessage({ type, requestId }, (response) => {
+        if (chrome.runtime.lastError) {
+          finish({
+            ok: false,
+            message: chrome.runtime.lastError.message ?? "extension runtime error",
+          });
+          return;
+        }
+        const resp = response as AuthResponseMessage | undefined;
+        if (!resp || resp.type !== "auth-response" || resp.requestId !== requestId) {
+          finish({ ok: false, message: "malformed response from service worker" });
+          return;
+        }
+        if (!resp.ok || (type === "auth-login" && !resp.user)) {
+          finish({ ok: false, message: resp.error ?? "ログインに失敗しました" });
+          return;
+        }
+        finish({ ok: true, user: resp.user as ApiUser });
+      });
+    } catch (e) {
+      finish({ ok: false, message: e instanceof Error ? e.message : String(e) });
+    }
+  });
+}
+
+/** Discordログインを開始する (background が launchWebAuthFlow を実行する) */
+export function authLogin(): Promise<AuthResult> {
+  return authCall("auth-login");
+}
+
+/** ログアウトする (background がサーバー失効とセッション削除を行う) */
+export async function authLogout(): Promise<void> {
+  // ログアウト応答に user は含まれないため、成否は問わない
+  await authCall("auth-logout").catch(() => undefined);
+}
+
 // ---- 高レベルAPIラッパー ----
 
 export type ReviewListResult = ApiResult<ApiReviewsResponse>;
@@ -144,8 +209,17 @@ export const api = {
   summary(itemId: number): Promise<SummaryResult> {
     return apiCall<ApiSummaryResponse>("GET", `/v1/items/${itemId}/summary`);
   },
-  mine(itemId: number, anonId: string): Promise<MineResult> {
-    return apiCall<ApiMineResponse>("GET", `/v1/items/${itemId}/mine`, { anonId });
+  /** 自分のレビュー (要ログイン。未ログイン時は呼ばないこと) */
+  mine(itemId: number): Promise<MineResult> {
+    return apiCall<ApiMineResponse>("GET", `/v1/items/${itemId}/mine`);
+  },
+  /** 自分のプロフィールと統計 (要ログイン) */
+  me(): Promise<ApiResult<ApiMeResponse>> {
+    return apiCall<ApiMeResponse>("GET", "/v1/me");
+  },
+  /** 自分のレビュー一覧 (要ログイン) */
+  myReviews(page: number): Promise<ReviewListResult> {
+    return apiCall<ApiReviewsResponse>("GET", `/v1/me/reviews?page=${page}`);
   },
   shopSummary(shop: string): Promise<SummaryResult> {
     return apiCall<ApiSummaryResponse>("GET", `/v1/shops/${shop}/summary`);
@@ -161,30 +235,25 @@ export const api = {
     itemId: number,
     rating: number,
     body: string,
-    anonId: string,
     shop?: string | null,
   ): Promise<MutationResult> {
     return apiCall("POST", `/v1/items/${itemId}/reviews`, {
-      body: { rating, body, anonId, ...(shop ? { shop } : {}) },
+      body: { rating, body, ...(shop ? { shop } : {}) },
     });
   },
   patch(
     reviewId: number,
     patch: { rating?: number; body?: string },
-    anonId: string,
     shop?: string | null,
   ): Promise<MutationResult> {
     return apiCall("PATCH", `/v1/reviews/${reviewId}`, {
       body: { ...patch, ...(shop ? { shop } : {}) },
-      anonId,
     });
   },
-  remove(reviewId: number, anonId: string): Promise<MutationResult> {
-    return apiCall("DELETE", `/v1/reviews/${reviewId}`, { anonId });
+  remove(reviewId: number): Promise<MutationResult> {
+    return apiCall("DELETE", `/v1/reviews/${reviewId}`);
   },
-  report(reviewId: number, anonId: string): Promise<MutationResult> {
-    return apiCall("POST", `/v1/reviews/${reviewId}/report`, {
-      body: { anonId },
-    });
+  report(reviewId: number): Promise<MutationResult> {
+    return apiCall("POST", `/v1/reviews/${reviewId}/report`, { body: {} });
   },
 };

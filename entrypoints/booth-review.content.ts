@@ -10,7 +10,6 @@ import {
   attachBadgeHostAfter,
   isShopPage,
 } from "../src/core/booth-dom";
-import { getOrCreateAnonId } from "../src/core/anon-id";
 import { mountPanel, mountBadge, type PanelHandle } from "../src/ui/panel";
 import { scanListingChips, listingStats } from "../src/ui/listing";
 import { API_ORIGIN } from "../src/shared/config";
@@ -65,7 +64,6 @@ export default defineContentScript({
       panel = mountPanel({
         shadowRoot,
         itemId,
-        getAnonId: () => getOrCreateAnonId(),
         getShop: () => extractShopFromUrl(location.href),
       });
       mountedTarget = `items:${itemId}`;
@@ -87,7 +85,6 @@ export default defineContentScript({
       panel = mountPanel({
         shadowRoot,
         itemId: 0,
-        getAnonId: () => getOrCreateAnonId(),
         mode: "shop",
         shop,
       });

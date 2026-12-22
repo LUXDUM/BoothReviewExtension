@@ -42,6 +42,7 @@ const chromeMock = {
     local: {
       async get(_key) { return {}; },
       async set(_items) {},
+      async remove(_keys) {},
     },
   },
 };
@@ -87,8 +88,10 @@ const shadow = window.document.getElementById("boothreview-panel-host")?.shadowR
 console.log("=== badge host:", window.document.getElementById("boothreview-badge-host") ? "YES" : "NO");
 console.log("=== summary text (shadow):", shadow?.querySelector(".br-summary")?.textContent ?? "(no panel)");
 console.log("=== form visible:", shadow?.querySelector(".br-form")?.children.length ?? 0, "children");
+console.log("=== auth text (shadow):", shadow?.querySelector(".br-auth")?.textContent ?? "(no auth area)");
+console.log("=== login button:", shadow?.querySelector(".br-login-btn") ? "YES" : "NO");
 console.log("=== api calls (sendMessage):", calls.length);
-for (const c of calls) console.log("   ", c.method, c.path, c.anonId ? `(anonId: ${c.anonId})` : "");
+for (const c of calls) console.log("   ", c.type, c.method ?? "", c.path ?? "");
 console.log("=== errors captured:", errors.length);
 for (const e of errors) console.log(e);
 process.exit(errors.length ? 1 : 0);

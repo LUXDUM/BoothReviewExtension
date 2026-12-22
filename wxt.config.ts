@@ -15,8 +15,8 @@ import { API_ORIGIN } from "./src/shared/config";
 export default defineConfig({
   manifest: {
     name: "BOOTH 商品ページ 第三者レビュー",
-    description: "BOOTH 商品ページ上に当サービスのレビューを表示・投稿できる拡張です。BOOTH 本体には送信しません。",
-    permissions: ["storage"],
+    description: "BOOTH 商品ページ上に当サービスのレビューを表示・投稿できる拡張です。投稿にはDiscordログインが必要です。BOOTH 本体には送信しません。",
+    permissions: ["storage", "identity"],
     host_permissions: ["*://*.booth.pm/*", `${API_ORIGIN}/*`],
   },
 });

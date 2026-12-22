@@ -1,10 +1,28 @@
 /** API DTO / メッセージ型の共有定義 */
 
+/** Discord OAuth でログインしたユーザー */
+export type ApiUser = {
+  id: number | string;
+  discordId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+};
+
+/**
+ * 公開レビューの作者表示。
+ * 旧・匿名レビューは username / avatarUrl が null で、displayName のみ表示する。
+ */
+export type ApiAuthor = {
+  displayName: string;
+  username: string | null;
+  avatarUrl: string | null;
+};
+
 export type ApiReview = {
   id: number;
-  /** 投稿者の匿名ID短縮ハッシュ (頭8文字。サーバー側で付与される) */
-  author?: string;
-  /** ショップ集計 (/v1/shops/:shop/reviews) の一覧でのみ付く */
+  author?: ApiAuthor;
+  /** ショップ集計・自分のレビュー一覧でのみ付く */
   itemId?: number;
   rating: number;
   body: string;
@@ -34,6 +52,22 @@ export type ApiMineResponse = {
   review: ApiReview | null;
 };
 
+/** POST /v1/auth/exchange の応答 */
+export type ApiExchangeResponse = {
+  token: string;
+  expiresAt: string;
+  user: ApiUser;
+};
+
+/** GET /v1/me の応答 */
+export type ApiMeResponse = {
+  user: ApiUser;
+  stats: {
+    reviewCount: number;
+    averageRating: number | null;
+  };
+};
+
 export type ApiErrorResponse = {
   error: {
     code: string;
@@ -43,23 +77,37 @@ export type ApiErrorResponse = {
 };
 
 /** Content Script → Service Worker のメッセージ型 */
-export type ApiRequestMessage =
-  | {
-      type: "api-request";
-      requestId: string;
-      method: "GET" | "POST" | "PATCH" | "DELETE";
-      path: string;
-      body?: unknown;
-      anonId?: string; // 送信時にヘッダ X-Anon-ID に変換される
-    };
+export type ApiRequestMessage = {
+  type: "api-request";
+  requestId: string;
+  method: "GET" | "POST" | "PATCH" | "DELETE";
+  path: string;
+  body?: unknown;
+};
 
-export type ApiResponseMessage =
-  | {
-      type: "api-response";
-      requestId: string;
-      ok: boolean;
-      status: number;
-      data: unknown;
-      networkError?: true;
-      error?: string;
-    };
+/** ログイン・ログアウトは Service Worker 側で identity API を使って処理する */
+export type AuthRequestMessage =
+  | { type: "auth-login"; requestId: string }
+  | { type: "auth-logout"; requestId: string };
+
+export type ExtensionRequestMessage = ApiRequestMessage | AuthRequestMessage;
+
+export type ApiResponseMessage = {
+  type: "api-response";
+  requestId: string;
+  ok: boolean;
+  status: number;
+  data: unknown;
+  networkError?: true;
+  error?: string;
+};
+
+export type AuthResponseMessage = {
+  type: "auth-response";
+  requestId: string;
+  ok: boolean;
+  /** ログイン成功時のみ。トークン自体は content script へ渡さない */
+  user?: ApiUser;
+  expiresAt?: string;
+  error?: string;
+};
