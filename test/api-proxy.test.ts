@@ -67,7 +67,6 @@ describe("requiresAuth", () => {
     expect(requiresAuth("GET", "/v1/items/ratings")).toBe(false);
     expect(requiresAuth("GET", "/v1/me")).toBe(true);
     expect(requiresAuth("GET", "/v1/me/reviews")).toBe(true);
-    expect(requiresAuth("GET", "/v1/items/1/mine")).toBe(true);
     expect(requiresAuth("POST", "/v1/reviews/1/reactions")).toBe(true);
     expect(requiresAuth("PATCH", "/v1/me")).toBe(true);
   });
@@ -137,23 +136,31 @@ describe("handleApiRequest auth attachment", () => {
 });
 
 describe("handleApiRequest multipart", () => {
-  it("rebuilds FormData with fields and the image file", async () => {
+  it("rebuilds FormData with fields and multiple image files", async () => {
     const { deps, calls } = makeDeps({
       loggedIn: true,
       responses: [jsonResponse(201, { review: { id: 1 } })],
     });
     const res = await handleApiRequest(
       msg({
-        method: "POST",
-        path: "/v1/items/1/reviews",
+        method: "PATCH",
+        path: "/v1/reviews/42",
         multipart: {
-          fields: { rating: "5", body: "良い" },
-          file: {
-            name: "image",
-            filename: "shot.webp",
-            contentType: "image/webp",
-            dataBase64: btoa("\x01\x02\x03"),
-          },
+          fields: { rating: "5", body: "良い", keepImageIds: "10" },
+          files: [
+            {
+              name: "image",
+              filename: "a.webp",
+              contentType: "image/webp",
+              dataBase64: btoa("\x01\x02\x03"),
+            },
+            {
+              name: "image",
+              filename: "b.png",
+              contentType: "image/png",
+              dataBase64: btoa("\x04\x05"),
+            },
+          ],
         },
       }),
       deps,
@@ -168,10 +175,16 @@ describe("handleApiRequest multipart", () => {
     const form = call.init.body as FormData;
     expect(form.get("rating")).toBe("5");
     expect(form.get("body")).toBe("良い");
-    const sent = form.get("image") as File;
-    expect(sent.name).toBe("shot.webp");
-    expect(sent.type).toBe("image/webp");
-    expect(new Uint8Array(await sent.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
+    expect(form.get("keepImageIds")).toBe("10");
+    const sent = form.getAll("image") as File[];
+    expect(sent.map((f) => f.name)).toEqual(["a.webp", "b.png"]);
+    expect(sent.map((f) => f.type)).toEqual(["image/webp", "image/png"]);
+    expect(new Uint8Array(await (sent[0] as File).arrayBuffer())).toEqual(
+      new Uint8Array([1, 2, 3]),
+    );
+    expect(new Uint8Array(await (sent[1] as File).arrayBuffer())).toEqual(
+      new Uint8Array([4, 5]),
+    );
   });
 });
 

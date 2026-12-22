@@ -21,13 +21,15 @@ describe("base64 round trip", () => {
 });
 
 describe("buildMultipartPayload / multipartPayloadToFormData", () => {
-  it("carries fields and a file through serialization", async () => {
-    const file = new File([new Uint8Array([1, 2, 3, 250])], "shot.png", {
-      type: "image/png",
-    });
+  it("carries fields and multiple same-name files through serialization", async () => {
+    const files = [
+      new File([new Uint8Array([1, 2, 3, 250])], "a.png", { type: "image/png" }),
+      new File([new Uint8Array([9, 8])], "b.webp", { type: "image/webp" }),
+      new File(["jpeg"], "c.jpg", { type: "image/jpeg" }),
+    ];
     const payload = await buildMultipartPayload(
       { rating: "5", body: "良い", shop: "example" },
-      { fieldName: "image", file },
+      files.map((file) => ({ fieldName: "image", file })),
     );
     // メッセージとして送れる形 (JSON化しても壊れない) であること
     const revived = JSON.parse(JSON.stringify(payload)) as typeof payload;
@@ -35,22 +37,27 @@ describe("buildMultipartPayload / multipartPayloadToFormData", () => {
     expect(form.get("rating")).toBe("5");
     expect(form.get("body")).toBe("良い");
     expect(form.get("shop")).toBe("example");
-    const sent = form.get("image") as File;
-    expect(sent.name).toBe("shot.png");
-    expect(sent.type).toBe("image/png");
-    expect(new Uint8Array(await sent.arrayBuffer())).toEqual(
+    const sent = form.getAll("image") as File[];
+    expect(sent.map((f) => f.name)).toEqual(["a.png", "b.webp", "c.jpg"]);
+    expect(sent.map((f) => f.type)).toEqual(["image/png", "image/webp", "image/jpeg"]);
+    expect(new Uint8Array(await (sent[0] as File).arrayBuffer())).toEqual(
       new Uint8Array([1, 2, 3, 250]),
+    );
+    expect(new Uint8Array(await (sent[1] as File).arrayBuffer())).toEqual(
+      new Uint8Array([9, 8]),
     );
   });
 
-  it("supports payloads without a file (removeImage etc.)", async () => {
+  it("supports payloads without files and keeps an empty keepImageIds", async () => {
     const payload = await buildMultipartPayload({
       rating: "4",
       body: "本文",
-      removeImage: "true",
+      keepImageIds: "",
     });
+    expect(payload.files).toBeUndefined();
     const form = multipartPayloadToFormData(payload);
-    expect(form.get("removeImage")).toBe("true");
-    expect(form.get("image")).toBeNull();
+    // 空文字 = 既存画像を全削除 (フィールド自体は送る)
+    expect(form.get("keepImageIds")).toBe("");
+    expect(form.getAll("image")).toEqual([]);
   });
 });

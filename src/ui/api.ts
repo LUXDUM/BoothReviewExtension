@@ -2,7 +2,7 @@ import { buildMultipartPayload } from "../shared/multipart";
 import type {
   ApiErrorResponse,
   ApiMeResponse,
-  ApiMineResponse,
+  ApiReviewResponse,
   ApiRatingsResponse,
   ApiReactionsResponse,
   ApiRequestMessage,
@@ -72,7 +72,7 @@ export function apiCall<T>(
         status: 0,
         message: "バックグラウンド応答なし (拡張を再読込してください: chrome://extensions の更新ボタン)",
       });
-    }, opts.multipart?.file ? UPLOAD_TIMEOUT_MS : CALL_TIMEOUT_MS);
+    }, opts.multipart?.files?.length ? UPLOAD_TIMEOUT_MS : CALL_TIMEOUT_MS);
     const finish = (r: ApiResult<T>): void => {
       clearTimeout(timer);
       resolve(r);
@@ -208,9 +208,8 @@ export async function authLogout(): Promise<void> {
 
 export type ReviewListResult = ApiResult<ApiReviewsResponse>;
 export type SummaryResult = ApiResult<ApiSummaryResponse>;
-export type MineResult = ApiResult<ApiMineResponse>;
 export type MutationResult = ApiResult<
-  { review: ApiMineResponse["review"] } & { created?: boolean } | { ok: true } | Record<string, unknown>
+  { review: ApiReviewResponse["review"] } & { created?: boolean } | { ok: true } | Record<string, unknown>
 >;
 
 export const api = {
@@ -222,10 +221,6 @@ export const api = {
   },
   summary(itemId: number): Promise<SummaryResult> {
     return apiCall<ApiSummaryResponse>("GET", `/v1/items/${itemId}/summary`);
-  },
-  /** 自分のレビュー (要ログイン。未ログイン時は呼ばないこと) */
-  mine(itemId: number): Promise<MineResult> {
-    return apiCall<ApiMineResponse>("GET", `/v1/items/${itemId}/mine`);
   },
   /** 自分のプロフィールと統計 (要ログイン) */
   me(): Promise<ApiResult<ApiMeResponse>> {
@@ -259,7 +254,7 @@ export const api = {
     });
   },
   /**
-   * レビュー投稿 (multipart/form-data)。
+   * レビュー投稿 (multipart/form-data)。画像は image フィールドで最大3枚。
    * 画像ファイルは base64 化して background へ渡し、background が FormData を再構成する。
    */
   async post(
@@ -268,7 +263,7 @@ export const api = {
       rating: number;
       body: string;
       shop?: string | null;
-      image?: File | null;
+      images?: readonly File[];
     },
   ): Promise<MutationResult> {
     const fields: Record<string, string> = {
@@ -278,30 +273,32 @@ export const api = {
     if (input.shop) fields.shop = input.shop;
     const multipart = await buildMultipartPayload(
       fields,
-      input.image ? { fieldName: "image", file: input.image } : null,
+      (input.images ?? []).map((file) => ({ fieldName: "image", file })),
     );
     return apiCall("POST", `/v1/items/${itemId}/reviews`, { multipart });
   },
-  /** レビュー編集 (multipart/form-data)。removeImage で添付画像を削除する */
+  /**
+   * レビュー編集 (multipart/form-data)。
+   * keepImageIds は残す既存画像の id (カンマ区切り、空文字=全削除)。
+   * 省略した場合はサーバー側で全保持になる。新規画像は image フィールドで複数。
+   */
   async patch(
     reviewId: number,
     input: {
       rating: number;
       body: string;
-      shop?: string | null;
-      image?: File | null;
-      removeImage?: boolean;
+      keepImageIds?: string;
+      images?: readonly File[];
     },
   ): Promise<MutationResult> {
     const fields: Record<string, string> = {
       rating: String(input.rating),
       body: input.body,
     };
-    if (input.shop) fields.shop = input.shop;
-    if (input.removeImage && !input.image) fields.removeImage = "true";
+    if (input.keepImageIds !== undefined) fields.keepImageIds = input.keepImageIds;
     const multipart = await buildMultipartPayload(
       fields,
-      input.image ? { fieldName: "image", file: input.image } : null,
+      (input.images ?? []).map((file) => ({ fieldName: "image", file })),
     );
     return apiCall("PATCH", `/v1/reviews/${reviewId}`, { multipart });
   },

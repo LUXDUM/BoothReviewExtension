@@ -31,22 +31,21 @@ export function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-/** フィールドと任意のファイルから直列化ペイロードを作る (content script 側) */
+/** フィールドと任意の複数ファイルから直列化ペイロードを作る (content script 側) */
 export async function buildMultipartPayload(
   fields: Record<string, string>,
-  file?: { fieldName: string; file: File } | null,
+  files?: readonly { fieldName: string; file: File }[] | null,
 ): Promise<MultipartPayload> {
-  if (!file) return { fields };
-  const buffer = await file.file.arrayBuffer();
-  return {
-    fields,
-    file: {
-      name: file.fieldName,
-      filename: file.file.name,
-      contentType: file.file.type,
-      dataBase64: arrayBufferToBase64(buffer),
-    },
-  };
+  if (!files || files.length === 0) return { fields };
+  const parts = await Promise.all(
+    files.map(async ({ fieldName, file }) => ({
+      name: fieldName,
+      filename: file.name,
+      contentType: file.type,
+      dataBase64: arrayBufferToBase64(await file.arrayBuffer()),
+    })),
+  );
+  return { fields, files: parts };
 }
 
 /** 直列化ペイロードから FormData を再構成する (background 側) */
@@ -55,12 +54,13 @@ export function multipartPayloadToFormData(payload: MultipartPayload): FormData 
   for (const [name, value] of Object.entries(payload.fields)) {
     form.append(name, value);
   }
-  if (payload.file) {
-    const bytes = base64ToBytes(payload.file.dataBase64);
+  for (const file of payload.files ?? []) {
+    const bytes = base64ToBytes(file.dataBase64);
     const blob = new Blob([bytes.buffer as ArrayBuffer], {
-      type: payload.file.contentType,
+      type: file.contentType,
     });
-    form.append(payload.file.name, blob, payload.file.filename);
+    // 同名 (image) の複数ファイルは append の順序どおり送られる
+    form.append(file.name, blob, file.filename);
   }
   return form;
 }

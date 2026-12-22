@@ -9,7 +9,7 @@ import { normalizeApiUser } from "./review";
  * background.ts から切り出して、fetch / セッション操作を差し替えてテストできる形にした。
  *
  * - ログイン中は公開GET (一覧等) にも Bearer を付ける
- *   (リアクションの reacted 表示のため)。未ログイン時は付けない
+ *   (myReview とリアクションの reacted 表示のため)。未ログイン時は付けない
  * - 無効トークンで公開閲覧が落ちないのはサーバー側保証だが、万一 401 が
  *   返ったらセッションを破棄して未認証で1回だけ再試行する
  * - multipart は直列化ペイロードから FormData を再構成する
@@ -26,7 +26,7 @@ export type ApiProxyDeps = {
 /** 認証が必須のリクエストかどうか (公開GETは false) */
 export function requiresAuth(method: string, pathname: string): boolean {
   if (method !== "GET") return true;
-  return pathname === "/v1/me" || pathname.startsWith("/v1/me/") || pathname.endsWith("/mine");
+  return pathname === "/v1/me" || pathname.startsWith("/v1/me/");
 }
 
 function errorResponse(

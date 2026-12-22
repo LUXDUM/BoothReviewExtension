@@ -24,6 +24,12 @@ export type ApiReaction = {
   reacted: boolean;
 };
 
+/** レビュー添付画像。url は相対パス ("/v1/images/<imageId>") */
+export type ApiReviewImage = {
+  id: number;
+  url: string;
+};
+
 export type ApiReview = {
   id: number;
   author?: ApiAuthor;
@@ -31,8 +37,10 @@ export type ApiReview = {
   itemId?: number;
   rating: number;
   body: string;
-  /** 添付画像の相対パス ("/v1/images/<reviewId>")。無ければ null */
-  imageUrl: string | null;
+  /** 添付画像 (最大3枚)。編集時の keepImageIds はこの id を使う */
+  images: ApiReviewImage[];
+  /** 添付画像URLの相対パス配列 (images[].url と同内容) */
+  imageUrls: string[];
   reactions: ApiReaction[];
   createdAt: string;
   updatedAt: string;
@@ -43,6 +51,12 @@ export type ReviewSort = "newest" | "rating_desc" | "rating_asc";
 
 export type ApiReviewsResponse = {
   reviews: ApiReview[];
+  /**
+   * 商品レビュー一覧でのみ付く自分のレビュー。
+   * reviews 配列と total からは除外され、どのページでも返る。
+   * 未ログイン・未投稿なら null。
+   */
+  myReview?: ApiReview | null;
   page: number;
   perPage: number;
   total: number;
@@ -59,7 +73,8 @@ export type ApiRatingsResponse = {
   ratings: Record<string, ApiSummaryResponse>;
 };
 
-export type ApiMineResponse = {
+/** 投稿・編集の応答 */
+export type ApiReviewResponse = {
   review: ApiReview | null;
 };
 
@@ -112,7 +127,8 @@ export type MultipartFilePart = {
 
 export type MultipartPayload = {
   fields: Record<string, string>;
-  file?: MultipartFilePart;
+  /** 同名フィールド (image) の複数ファイルも順序どおり保持する */
+  files?: MultipartFilePart[];
 };
 
 /** Content Script → Service Worker のメッセージ型 */

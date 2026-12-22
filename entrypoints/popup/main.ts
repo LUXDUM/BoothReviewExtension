@@ -1,4 +1,4 @@
-import { API_ORIGIN } from "../../src/shared/config";
+import { API_ORIGIN, PRIVACY_POLICY_URL } from "../../src/shared/config";
 import type {
   ApiMeResponse,
   ApiReaction,
@@ -16,12 +16,16 @@ import {
   saveSession,
   type AuthSession,
 } from "../../src/core/auth";
-import { resolveImageUrl, validateDisplayNameInput } from "../../src/core/review";
+import {
+  getReviewImages,
+  resolveImageUrl,
+  validateDisplayNameInput,
+} from "../../src/core/review";
 import { buildReactionRow } from "../../src/ui/reactions";
 
 /**
  * 拡張ポップアップ。
- * - 未ログイン: ログイン画面 (説明 + Discordでログインボタン)
+ * - 未ログイン: ログイン画面 (Discordでログインボタン)
  * - ログイン中: プロフィール画面 (アバター、表示名の編集、件数、自分のレビュー、ログアウト)
  * host_permissions があるため API へ直接 fetch する。ログイン自体は auth.ts を共用する。
  */
@@ -45,6 +49,18 @@ function btn(cls: string, text: string): HTMLButtonElement {
   b.textContent = text;
   b.type = "button";
   return b;
+}
+
+function privacyFooter(): HTMLElement {
+  const footer = el("div", "footer");
+  const link = document.createElement("a");
+  link.className = "privacy-link";
+  link.href = PRIVACY_POLICY_URL;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "プライバシーポリシー";
+  footer.append(link);
+  return footer;
 }
 
 function stars(rating: number): string {
@@ -103,18 +119,13 @@ async function syncSessionUser(user: ApiUser): Promise<void> {
 
 function renderLogin(message?: string, isError = false): void {
   const title = el("h1", undefined, "BOOTH レビュー");
-  const note = el(
-    "p",
-    "note",
-    "レビューの閲覧はログインなしでできます。投稿・編集・通報・リアクションには Discord ログインが必要です。投稿には表示名とアイコンが表示されます。",
-  );
   const loginBtn = btn("button button-block login-button", "Discordでログイン");
   const status = el("div", isError ? "status error" : "status", message ?? "");
 
   loginBtn.addEventListener("click", async () => {
     loginBtn.disabled = true;
     status.className = "status";
-    status.textContent = "Discordログイン画面を開いています…";
+    status.textContent = "ログイン中…";
     try {
       session = await login();
       page = 1;
@@ -126,7 +137,7 @@ function renderLogin(message?: string, isError = false): void {
     }
   });
 
-  app.replaceChildren(title, note, loginBtn, status);
+  app.replaceChildren(title, loginBtn, status, privacyFooter());
 }
 
 // ---- プロフィール画面 ----
@@ -144,11 +155,7 @@ function buildDisplayNameEditor(user: ApiUser, nameEl: HTMLElement): HTMLElement
   input.setAttribute("aria-label", "表示名");
   const saveBtn = btn("button", "保存する");
   row.append(input, saveBtn);
-  const help = el(
-    "div",
-    "field-help",
-    "32文字まで。空にして保存すると、Discordの名前に戻ります。",
-  );
+  const help = el("div", "field-help", "32文字まで");
   const status = el("div", "field-status");
   wrap.append(label, row, help, status);
 
@@ -205,22 +212,28 @@ function renderReviewItem(
   const body = el("div", "body", review.body);
   li.append(head, body);
 
-  const imageUrl = resolveImageUrl(review.imageUrl);
-  if (imageUrl) {
-    const link = document.createElement("a");
-    link.className = "review-image-link";
-    link.href = imageUrl;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.setAttribute("aria-label", "添付画像を原寸で開く");
-    const img = document.createElement("img");
-    img.className = "review-image";
-    img.src = imageUrl;
-    img.alt = "レビューに添付された画像";
-    img.loading = "lazy";
-    img.referrerPolicy = "no-referrer";
-    link.append(img);
-    li.append(link);
+  const imageUrls = getReviewImages(review)
+    .map((image) => resolveImageUrl(image.url))
+    .filter((url): url is string => url !== null);
+  if (imageUrls.length > 0) {
+    const wrap = el("div", "review-images");
+    for (const imageUrl of imageUrls) {
+      const link = document.createElement("a");
+      link.className = "review-image-link";
+      link.href = imageUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.setAttribute("aria-label", "添付画像を原寸で開く");
+      const img = document.createElement("img");
+      img.className = "review-image";
+      img.src = imageUrl;
+      img.alt = "レビューに添付された画像";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      link.append(img);
+      wrap.append(link);
+    }
+    li.append(wrap);
   }
 
   const reactions = buildReactionRow(
@@ -262,7 +275,7 @@ async function renderProfile(): Promise<void> {
     renderLogin();
     return;
   }
-  app.replaceChildren(el("div", "note", "プロフィールを読み込み中…"));
+  app.replaceChildren(el("div", "note", "読み込み中…"), privacyFooter());
 
   let me: ApiMeResponse;
   let reviews: ApiReviewsResponse;
@@ -296,15 +309,13 @@ async function renderProfile(): Promise<void> {
   const stats = el(
     "div",
     "stats",
-    me.stats.reviewCount === 0
-      ? "まだレビューを投稿していません"
-      : `レビュー ${me.stats.reviewCount}件 / 平均 ★ ${me.stats.averageRating ?? "-"}`,
+    `レビュー ${me.stats.reviewCount}件 / 平均 ★ ${me.stats.averageRating ?? "-"}`,
   );
 
   const status = el("div", "status error");
   const list = el("ol", "review-list") as HTMLOListElement;
   if (reviews.reviews.length === 0) {
-    list.append(el("li", "review-item", "投稿したレビューはありません"));
+    list.append(el("li", "review-item", "レビューはありません"));
   } else {
     list.replaceChildren(
       ...reviews.reviews.map((review) =>
@@ -343,6 +354,7 @@ async function renderProfile(): Promise<void> {
     list,
     moreWrap,
     logoutBtn,
+    privacyFooter(),
   );
 }
 

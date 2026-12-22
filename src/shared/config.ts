@@ -3,3 +3,5 @@
  */
 
 export const API_ORIGIN = "https://reviews.luxdum.win";
+
+export const PRIVACY_POLICY_URL = `${API_ORIGIN}/privacy`;

@@ -1,12 +1,28 @@
-import type { ApiReaction, ApiReview, ApiUser, ReviewSort } from "../shared/types";
+import type {
+  ApiReaction,
+  ApiReview,
+  ApiReviewImage,
+  ApiUser,
+  ReviewSort,
+} from "../shared/types";
+import { PRIVACY_POLICY_URL } from "../shared/config";
 import { getCurrentUser } from "../core/auth";
+import { IMAGE_ACCEPT_ATTR, prepareImageFile, type PreparedImage } from "../core/image";
 import {
-  IMAGE_ACCEPT_ATTR,
-  formatBytes,
-  prepareImageFile,
-  type PreparedImage,
-} from "../core/image";
-import { isValidReviewBody, resolveImageUrl, validateDisplayNameInput } from "../core/review";
+  MAX_REVIEW_IMAGES,
+  buildKeepImageIds,
+  editImageCount,
+  getReviewImages,
+  imageLimitError,
+  isValidReviewBody,
+  resolveImageUrl,
+  shouldShowPostForm,
+  splitMyReview,
+  startInlineEdit,
+  toggleRemovedImage,
+  validateDisplayNameInput,
+  type InlineEditDraft,
+} from "../core/review";
 import { api, authLogin, authLogout, type MutationResult } from "./api";
 import { buildReactionRow } from "./reactions";
 import { buildStars } from "./stars";
@@ -16,8 +32,10 @@ import { buildStars } from "./stars";
  * - Shadow DOM で BOOTH 側 CSS との干渉を隔離する
  * - レビュー本文は textContent で表示し、HTML として解釈しない (XSS対策)
  * - 投稿・編集・削除・通報・リアクションは Discord ログイン必須。未ログインは閲覧のみ
+ * - 自分のレビューは一覧の先頭に固定し、その場でインライン編集できる。
+ *   投稿フォームは未投稿のときだけ出す
  * - ヘッダーのユーザー表示からプロフィール画面 (パネル内ビュー) へ遷移する
- * - 添付画像は上限超過時に自動圧縮してから multipart で送る
+ * - 添付画像は最大3枚。上限超過時に自動圧縮してから multipart で送る
  */
 
 export type PanelHandle = { destroy(): void };
@@ -33,7 +51,7 @@ type MountDeps = {
   mode?: "item" | "shop";
   /** ショップモードでの対象ショップ (BOOTH のサブドメイン) */
   shop?: string | null;
-  /** 投稿・編集時に現在URLのショップ紐付けを付けるためのコールバック */
+  /** 投稿時に現在URLのショップ紐付けを付けるためのコールバック */
   getShop?: () => string | null;
 };
 
@@ -52,25 +70,39 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   let sort: ReviewSort = "newest";
   let currentReviews: ApiReview[] = [];
   let mine: ApiReview | null = null;
+  /** 一覧 (myReview 含む) を一度でも取得したか。取得前は投稿フォームを出さない */
+  let reviewsLoaded = false;
   /** ログイン中ユーザー (未ログイン・期限切れは null) */
   let currentUser: ApiUser | null = null;
   let authLoaded = false;
   let view: "reviews" | "profile" = "reviews";
   let profilePage = 1;
   let profileTotalPages = 1;
-  let editing = false;
   let destroyed = false;
+  // 投稿フォームの状態
   let selectedRating = 0;
   /** 入力中の本文。再描画 (画像圧縮完了・再取得等) で消えないよう保持する */
   let draftBody: string | null = null;
-  // 添付画像の状態
-  let preparedImage: PreparedImage | null = null;
-  let imagePreviewUrl: string | null = null;
-  let imageError: string | null = null;
-  let imageProcessing = false;
-  let imageProcessSeq = 0;
-  /** 編集時に既存画像を削除するか */
-  let removeExistingImage = false;
+  // インライン編集の状態 (null なら編集していない)
+  let editDraft: InlineEditDraft | null = null;
+
+  /** 選択済み画像1件 (圧縮済みファイル + プレビューURL) */
+  type PreparedEntry = { key: number; prepared: PreparedImage; previewUrl: string };
+  type ImageState = {
+    entries: PreparedEntry[];
+    error: string | null;
+    processing: boolean;
+    seq: number;
+  };
+  const newImageState = (): ImageState => ({
+    entries: [],
+    error: null,
+    processing: false,
+    seq: 0,
+  });
+  const postImages = newImageState();
+  const editImages = newImageState();
+  let imageEntrySeq = 0;
 
   const el: CreateEl = (tag, cls, text) => {
     const node = document.createElement(tag);
@@ -112,7 +144,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   const profileArea = el("div", "br-profile");
   profileArea.hidden = true;
   const toolbar = el("div", "br-toolbar");
-  const summaryLine = el("div", "br-summary", "レビューを読み込み中…");
+  const summaryLine = el("div", "br-summary", "読み込み中…");
   const sortWrap = el("label", "br-sort");
   sortWrap.append(el("span", "br-sort-label", "並び替え"));
   const sortSelect = document.createElement("select");
@@ -128,7 +160,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   sortSelect.addEventListener("change", () => {
     sort = sortSelect.value as ReviewSort;
     page = 1;
-    void refresh({ reloadMine: false });
+    void refresh();
   });
   sortWrap.append(sortSelect);
   toolbar.append(summaryLine, sortWrap);
@@ -143,7 +175,15 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   } else {
     mainArea.append(toolbar, list, moreWrap, formArea);
   }
-  root.append(authArea, mainArea, profileArea, statusArea);
+  const footer = el("div", "br-footer");
+  const privacyLink = document.createElement("a");
+  privacyLink.className = "br-privacy-link";
+  privacyLink.href = PRIVACY_POLICY_URL;
+  privacyLink.target = "_blank";
+  privacyLink.rel = "noopener noreferrer";
+  privacyLink.textContent = "プライバシーポリシー";
+  footer.append(privacyLink);
+  root.append(authArea, mainArea, profileArea, statusArea, footer);
   shadowRoot.append(styleNode, root);
   renderAuth();
   if (!isShop) renderForm();
@@ -172,18 +212,13 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   function renderAuth(): void {
     authArea.replaceChildren();
     if (!authLoaded) {
-      authArea.append(el("span", "br-auth-note", "ログイン状態を確認中…"));
+      authArea.append(el("span", "br-auth-note", "確認中…"));
       return;
     }
     if (!currentUser) {
-      const note = el(
-        "span",
-        "br-auth-note",
-        "未ログインのため閲覧のみです。投稿・通報・リアクションには Discord ログインが必要です。",
-      );
       const loginBtn = btn("br-button br-login-btn", "Discordでログイン");
       loginBtn.addEventListener("click", () => void doLogin(loginBtn));
-      authArea.append(note, loginBtn);
+      authArea.append(loginBtn);
       return;
     }
     // ログイン中: アバター＋表示名。クリックでプロフィール画面へ
@@ -211,8 +246,8 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       currentUser = res.user;
       authLoaded = true;
       renderAuth();
-      setStatus(`${res.user.displayName} としてログインしました`);
-      await refresh({ resetPage: true, reloadMine: true });
+      setStatus("ログインしました");
+      await refresh({ resetPage: true });
       return true;
     } catch (e) {
       setStatus(asMessage(e), true);
@@ -225,8 +260,8 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   /** 未ログイン時に操作しようとしたらログインを促す */
   async function promptLogin(action: string): Promise<boolean> {
     if (currentUser) return true;
-    if (!confirm(`${action}には Discord ログインが必要です。ログイン画面を開きますか?`)) {
-      setStatus(`${action}には Discord ログインが必要です`, true);
+    if (!confirm(`${action}にはログインが必要です。ログインしますか?`)) {
+      setStatus(`${action}にはログインが必要です`, true);
       return false;
     }
     return doLogin();
@@ -236,8 +271,9 @@ export function mountPanel(deps: MountDeps): PanelHandle {
   function handleUnauthorized(): void {
     currentUser = null;
     mine = null;
-    editing = false;
+    cancelInlineEdit();
     renderAuth();
+    renderList();
     if (!isShop) renderForm();
     setStatus("ログインの有効期限が切れました。再度ログインしてください。", true);
   }
@@ -267,7 +303,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     profilePage = 1;
     mainArea.hidden = true;
     profileArea.hidden = false;
-    profileArea.replaceChildren(el("div", "br-profile-loading", "プロフィールを読み込み中…"));
+    profileArea.replaceChildren(el("div", "br-profile-loading", "読み込み中…"));
     await renderProfile();
   }
 
@@ -284,11 +320,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     input.setAttribute("aria-label", "表示名");
     const saveBtn = btn("br-button", "保存する");
     row.append(input, saveBtn);
-    const help = el(
-      "div",
-      "br-field-help",
-      "32文字まで。空にして保存すると、Discordの名前に戻ります。",
-    );
+    const help = el("div", "br-field-help", "32文字まで");
     const status = el("div", "br-field-status");
     wrap.append(label, row, help, status);
 
@@ -326,15 +358,10 @@ export function mountPanel(deps: MountDeps): PanelHandle {
         profileArea
           .querySelectorAll(".br-author-name")
           .forEach((node) => (node.textContent = updated.displayName));
-        if (mine?.author) mine.author = { ...mine.author, displayName: updated.displayName };
-        let listChanged = false;
-        for (const review of currentReviews) {
-          if (mine && review.id === mine.id && review.author) {
-            review.author = { ...review.author, displayName: updated.displayName };
-            listChanged = true;
-          }
+        if (mine?.author) {
+          mine.author = { ...mine.author, displayName: updated.displayName };
+          renderList();
         }
-        if (listChanged) renderList();
       } catch (e) {
         status.className = "br-field-status br-error";
         status.textContent = asMessage(e);
@@ -379,9 +406,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     const statsLine = el(
       "div",
       "br-profile-stats",
-      stats.reviewCount === 0
-        ? "まだレビューを投稿していません"
-        : `レビュー ${stats.reviewCount}件 / 平均 ★ ${stats.averageRating ?? "-"}`,
+      `レビュー ${stats.reviewCount}件 / 平均 ★ ${stats.averageRating ?? "-"}`,
     );
 
     const logoutBtn = btn("br-button br-button-sub", "ログアウト");
@@ -390,12 +415,13 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       await authLogout();
       currentUser = null;
       mine = null;
-      editing = false;
+      cancelInlineEdit();
       showReviews();
       renderAuth();
+      renderList();
       if (!isShop) renderForm();
       setStatus("ログアウトしました");
-      await refresh({ resetPage: true, reloadMine: true });
+      await refresh({ resetPage: true });
     });
 
     const myList = el("ol", "br-list") as HTMLOListElement;
@@ -405,7 +431,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
         ...reviewsRes.data.reviews.map((review) => renderReviewItem(review, { own: true })),
       );
       if (reviewsRes.data.reviews.length === 0) {
-        myList.append(el("li", "br-item", "投稿したレビューはありません"));
+        myList.append(el("li", "br-item", "レビューはありません"));
       }
     } else {
       myList.append(el("li", "br-item br-error", errorMessage(reviewsRes)));
@@ -473,7 +499,7 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       review.reactions = res.data.reactions;
       if (!wasLoggedIn) {
         // ログイン直後は一覧が再描画済みのため、reacted 表示を合わせ直す
-        await refresh({ reloadMine: false });
+        await refresh();
       }
       return res.data.reactions;
     } catch (e) {
@@ -492,45 +518,51 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     return wrap;
   }
 
-  /** 添付画像のサムネイル。クリックで新規タブに原寸表示 */
-  function renderReviewImage(review: ApiReview): HTMLElement | null {
-    const url = resolveImageUrl(review.imageUrl);
-    if (!url) return null;
-    const link = document.createElement("a");
-    link.className = "br-review-image-link";
-    link.href = url;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.setAttribute("aria-label", "添付画像を原寸で開く");
-    const img = document.createElement("img");
-    img.className = "br-review-image";
-    img.src = url;
-    img.alt = "レビューに添付された画像";
-    img.loading = "lazy";
-    img.referrerPolicy = "no-referrer";
-    link.append(img);
-    return link;
+  /** 添付画像のサムネイル横並び。クリックで新規タブに原寸表示 */
+  function renderReviewImages(review: ApiReview): HTMLElement | null {
+    const images = getReviewImages(review)
+      .map((image) => resolveImageUrl(image.url))
+      .filter((url): url is string => url !== null);
+    if (images.length === 0) return null;
+    const wrap = el("div", "br-review-images");
+    for (const url of images) {
+      const link = document.createElement("a");
+      link.className = "br-review-image-link";
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.setAttribute("aria-label", "添付画像を原寸で開く");
+      const img = document.createElement("img");
+      img.className = "br-review-image";
+      img.src = url;
+      img.alt = "レビューに添付された画像";
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      link.append(img);
+      wrap.append(link);
+    }
+    return wrap;
   }
 
   function renderReviewItem(
     review: ApiReview,
-    opts: { own?: boolean } = {},
+    opts: { own?: boolean; pinned?: boolean } = {},
   ): HTMLLIElement {
-    const li = el("li", "br-item") as HTMLLIElement;
+    const li = el("li", opts.pinned ? "br-item br-item-mine" : "br-item") as HTMLLIElement;
     const head = el("div", "br-item-head");
     head.append(el("span", "br-stars", stars(review.rating)));
     head.append(renderAuthor(review));
     head.append(el("time", "br-date", formatDate(review.createdAt)));
-    // 本文は textContent のみ (innerHTML は使わない)
-    const body = el("div", "br-body", review.body);
-    const image = renderReviewImage(review);
+    if (opts.pinned) {
+      head.append(el("span", "br-mine-badge", "あなたのレビュー"));
+    }
     const reactions = buildReactionRow(review.reactions ?? [], (emoji) =>
       toggleReaction(review, emoji),
     );
     const foot = el("div", "br-item-foot");
 
-    if (review.itemId !== undefined && (isShop || opts.own)) {
-      // ショップ一覧・自分のレビューでは元商品へのリンクを付ける
+    if (review.itemId !== undefined && (isShop || opts.own) && !opts.pinned) {
+      // ショップ一覧・プロフィールの自分のレビューでは元商品へのリンクを付ける
       const link = document.createElement("a");
       link.className = "br-item-link";
       link.href =
@@ -542,17 +574,62 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       link.textContent = "商品ページへ ↗";
       foot.append(link);
     }
-    if (!opts.own) {
+
+    const isEditing = opts.pinned === true && editDraft !== null;
+    if (opts.pinned && !isEditing) {
+      const editBtn = btn("br-link", "編集");
+      editBtn.addEventListener("click", () => startInlineEditFor(review));
+      const deleteBtn = btn("br-link", "削除");
+      deleteBtn.addEventListener("click", () => void deleteMine(review, deleteBtn));
+      foot.append(editBtn, deleteBtn);
+    } else if (!opts.own) {
       foot.append(createReportButton(review));
     }
-    li.append(head, body);
-    if (image) li.append(image);
+
+    li.append(head);
+    if (isEditing && editDraft) {
+      // その場で編集フォームに切り替える (別フォームへの遷移・スクロールはしない)
+      li.append(buildInlineEditor(review, editDraft));
+    } else {
+      // 本文は textContent のみ (innerHTML は使わない)
+      li.append(el("div", "br-body", review.body));
+      const images = renderReviewImages(review);
+      if (images) li.append(images);
+    }
     li.append(reactions.element, foot);
     return li;
   }
 
   function renderList(): void {
-    list.replaceChildren(...currentReviews.map((r) => renderReviewItem(r)));
+    const items: HTMLLIElement[] = [];
+    // 自分のレビューはソート・ページングに影響されず先頭に固定する
+    if (!isShop && mine) {
+      items.push(renderReviewItem(mine, { own: true, pinned: true }));
+    }
+    for (const review of currentReviews) {
+      if (mine && review.id === mine.id) continue;
+      items.push(renderReviewItem(review));
+    }
+    list.replaceChildren(...items);
+  }
+
+  async function deleteMine(review: ApiReview, button: HTMLButtonElement): Promise<void> {
+    if (!confirm("レビューを削除しますか?")) return;
+    button.disabled = true;
+    clearStatus();
+    try {
+      const res = await api.remove(review.id);
+      if (res.ok) {
+        mine = null;
+        cancelInlineEdit();
+        renderList();
+        renderForm();
+      }
+      handleMutation(res, "レビューを削除しました");
+    } catch (e) {
+      button.disabled = false;
+      setStatus(asMessage(e), true);
+    }
   }
 
   function handleMutation(res: MutationResult, successMessage: string): void {
@@ -565,66 +642,54 @@ export function mountPanel(deps: MountDeps): PanelHandle {
       return;
     }
     setStatus(successMessage);
-    void refresh({ resetPage: true, reloadMine: true });
+    void refresh({ resetPage: true });
   }
 
-  async function refresh(opts?: { resetPage?: boolean; reloadMine?: boolean }): Promise<void> {
+  async function refresh(opts?: { resetPage?: boolean }): Promise<void> {
     if (destroyed) return;
     if (opts?.resetPage) page = 1;
 
-    // mine はログイン中のみ取得する (未ログインでは呼ばない)
-    const wantMine = !isShop && currentUser !== null && opts?.reloadMine !== false;
-    const [mineRes, summaryRes] = await Promise.all([
-      wantMine ? loadMine() : Promise.resolve(null),
+    const [summaryRes, listRes] = await Promise.all([
       isShop ? api.shopSummary(shop as string) : api.summary(itemId),
+      isShop ? api.shopList(shop as string, page, sort) : api.list(itemId, page, sort),
     ]);
-    if (mineRes) {
-      if (mineRes.ok) {
-        mine = mineRes.data.review;
-      } else if (mineRes.status === 401) {
-        handleUnauthorized();
-        return;
-      }
-    }
-    if (!isShop) renderForm();
+    if (destroyed) return;
 
-    if (!summaryRes.ok) {
-      summaryLine.textContent = errorMessage(summaryRes);
-      return;
-    }
-    const { count, average } = summaryRes.data;
-    summaryLine.textContent =
-      count === 0
-        ? "まだレビューがありません"
-        : `★ ${average ?? "-"} (${count}件のレビュー)`;
-
-    const listRes = isShop
-      ? await api.shopList(shop as string, page, sort)
-      : await api.list(itemId, page, sort);
     if (!listRes.ok) {
       setStatus(errorMessage(listRes), true);
       return;
     }
     totalPages = Math.max(1, listRes.data.totalPages);
-    currentReviews = listRes.data.reviews;
+    reviewsLoaded = true;
+    if (!isShop) {
+      // 自分のレビューは一覧レスポンスの myReview で受け取る
+      // (reviews / total からは除外済みで、どのページでも返る)
+      const split = splitMyReview(listRes.data);
+      mine = split.mine;
+      currentReviews = split.reviews;
+      if (!mine && editDraft) cancelInlineEdit();
+      renderForm();
+    } else {
+      currentReviews = listRes.data.reviews;
+    }
     renderList();
+
+    if (!summaryRes.ok) {
+      summaryLine.textContent = errorMessage(summaryRes);
+    } else {
+      const { count, average } = summaryRes.data;
+      summaryLine.textContent =
+        count === 0 ? "レビュー 0件" : `★ ${average ?? "-"} (${count}件)`;
+    }
 
     moreWrap.replaceChildren();
     if (page < totalPages) {
       const more = btn("br-button br-button-sub", "もっと見る");
       more.addEventListener("click", () => {
         page += 1;
-        void refresh({ reloadMine: false });
+        void refresh();
       });
       moreWrap.append(more);
-    }
-  }
-
-  async function loadMine(): Promise<ReturnType<typeof api.mine> | null> {
-    try {
-      return await api.mine(itemId);
-    } catch {
-      return null;
     }
   }
 
@@ -645,334 +710,401 @@ export function mountPanel(deps: MountDeps): PanelHandle {
     return e instanceof Error ? e.message : String(e);
   }
 
-  // ---- post / edit form ----
+  // ---- post / inline edit form ----
 
-  function clearImageSelection(): void {
-    imageProcessSeq += 1;
-    preparedImage = null;
-    imageError = null;
-    imageProcessing = false;
-    if (imagePreviewUrl) {
-      URL.revokeObjectURL(imagePreviewUrl);
-      imagePreviewUrl = null;
+  type ImageContext = "post" | "edit";
+
+  function imageStateOf(context: ImageContext): ImageState {
+    return context === "post" ? postImages : editImages;
+  }
+
+  function rerenderImageContext(context: ImageContext): void {
+    if (context === "post") {
+      renderForm();
+    } else {
+      renderList();
     }
   }
 
-  async function handleImageFile(file: File): Promise<void> {
-    const seq = ++imageProcessSeq;
-    imageProcessing = true;
-    imageError = null;
-    preparedImage = null;
-    if (imagePreviewUrl) {
-      URL.revokeObjectURL(imagePreviewUrl);
-      imagePreviewUrl = null;
+  function clearImageState(state: ImageState): void {
+    state.seq += 1;
+    for (const entry of state.entries) URL.revokeObjectURL(entry.previewUrl);
+    state.entries = [];
+    state.error = null;
+    state.processing = false;
+  }
+
+  /** 現在の画像枚数 (編集時は既存の保持分を含む) */
+  function currentImageCount(context: ImageContext): number {
+    const state = imageStateOf(context);
+    if (context === "edit" && mine && editDraft) {
+      return editImageCount(mine, editDraft, state.entries.length);
     }
-    renderForm();
+    return state.entries.length;
+  }
+
+  async function handleImageFiles(context: ImageContext, files: File[]): Promise<void> {
+    if (files.length === 0) return;
+    const state = imageStateOf(context);
+    const limitError = imageLimitError(currentImageCount(context), files.length);
+    if (limitError) {
+      // 上限を超える選択は受け付けない
+      state.error = limitError;
+      rerenderImageContext(context);
+      return;
+    }
+    const seq = ++state.seq;
+    state.processing = true;
+    state.error = null;
+    rerenderImageContext(context);
     try {
-      // 上限超過・長辺過大の画像はここで自動圧縮される
-      const prepared = await prepareImageFile(file);
-      if (seq !== imageProcessSeq || destroyed) return;
-      preparedImage = prepared;
-      removeExistingImage = false;
-      imagePreviewUrl = URL.createObjectURL(prepared.file);
-    } catch (e) {
-      if (seq !== imageProcessSeq || destroyed) return;
-      imageError = asMessage(e);
+      for (const file of files) {
+        try {
+          // 上限超過・長辺過大の画像はここで自動圧縮される
+          const prepared = await prepareImageFile(file);
+          if (seq !== state.seq || destroyed) return;
+          state.entries.push({
+            key: ++imageEntrySeq,
+            prepared,
+            previewUrl: URL.createObjectURL(prepared.file),
+          });
+        } catch (e) {
+          if (seq !== state.seq || destroyed) return;
+          state.error = asMessage(e);
+        }
+      }
     } finally {
-      if (seq === imageProcessSeq && !destroyed) {
-        imageProcessing = false;
-        renderForm();
+      if (seq === state.seq && !destroyed) {
+        state.processing = false;
+        rerenderImageContext(context);
       }
     }
   }
 
-  /** 画像添付エリア (選択・プレビュー・既存画像の差し替え/削除) */
-  function buildImageField(): HTMLElement {
+  /** 画像添付エリア (複数選択・プレビュー・個別削除。編集時は既存画像も並べる) */
+  function buildImageField(context: ImageContext): HTMLElement {
+    const state = imageStateOf(context);
     const wrap = el("div", "br-image-field");
-    wrap.append(el("div", "br-field-label", "スクリーンショット（任意）"));
+    wrap.append(el("div", "br-field-label", `画像（${MAX_REVIEW_IMAGES}枚まで）`));
 
     const input = document.createElement("input");
     input.className = "br-file-input";
     input.type = "file";
     input.accept = IMAGE_ACCEPT_ATTR;
-    input.setAttribute("aria-label", "スクリーンショットを選ぶ");
+    input.multiple = true;
+    input.disabled = state.processing;
+    input.setAttribute("aria-label", "画像を選ぶ");
     input.addEventListener("change", () => {
-      const file = input.files?.[0];
-      if (file) void handleImageFile(file);
+      const files = input.files ? Array.from(input.files) : [];
+      void handleImageFiles(context, files);
     });
     wrap.append(input);
-    wrap.append(
-      el(
-        "div",
-        "br-field-help",
-        "PNG・JPEG・WebP、1枚まで。5MBを超える画像や大きい画像は自動で圧縮します。",
-      ),
-    );
 
-    if (imageProcessing) {
-      wrap.append(el("div", "br-field-status", "画像を圧縮しています…"));
+    if (state.processing) {
+      wrap.append(el("div", "br-field-status", "圧縮中…"));
     }
-    if (imageError) {
-      const error = el("div", "br-field-status br-error", imageError);
+    if (state.error) {
+      const row = el("div", "br-image-error-row");
+      const error = el("span", "br-field-status br-error", state.error);
       error.setAttribute("role", "alert");
-      wrap.append(error);
+      const dismissBtn = btn("br-link", "×");
+      dismissBtn.setAttribute("aria-label", "エラーを閉じる");
+      dismissBtn.addEventListener("click", () => {
+        state.error = null;
+        rerenderImageContext(context);
+      });
+      row.append(error, dismissBtn);
+      wrap.append(row);
     }
 
-    if (preparedImage && imagePreviewUrl) {
-      const previewWrap = el("div", "br-image-preview-wrap");
-      const img = document.createElement("img");
-      img.className = "br-image-preview";
-      img.src = imagePreviewUrl;
-      img.alt = "添付する画像のプレビュー";
-      const note = el(
-        "div",
-        "br-image-note",
-        preparedImage.compressed
-          ? `圧縮して添付します（${formatBytes(preparedImage.originalSize)} → ${formatBytes(preparedImage.file.size)}）`
-          : `添付します（${formatBytes(preparedImage.file.size)}）`,
-      );
-      const clearBtn = btn("br-link", "選択を解除");
-      clearBtn.addEventListener("click", () => {
-        clearImageSelection();
-        renderForm();
-      });
-      previewWrap.append(img, note, clearBtn);
-      wrap.append(previewWrap);
-    } else if (imageError) {
-      const clearBtn = btn("br-link", "選択を解除");
-      clearBtn.addEventListener("click", () => {
-        clearImageSelection();
-        renderForm();
-      });
-      wrap.append(clearBtn);
-    } else if (mine?.imageUrl) {
-      // 自分の既存レビュー: 現在の画像を表示し、差し替え (上の選択) と削除ができる
-      const existing = renderReviewImage(mine);
-      if (existing) wrap.append(existing);
-      if (removeExistingImage) {
-        const row = el("div", "br-image-note-row");
-        row.append(el("span", "br-image-note", "保存するとこの画像を削除します"));
-        const undoBtn = btn("br-link", "削除を取り消す");
-        undoBtn.addEventListener("click", () => {
-          removeExistingImage = false;
-          renderForm();
-        });
-        row.append(undoBtn);
-        wrap.append(row);
-      } else {
-        const removeBtn = btn("br-link", "画像を削除");
-        removeBtn.addEventListener("click", () => {
-          removeExistingImage = true;
-          renderForm();
-        });
-        wrap.append(removeBtn);
+    const previews = el("div", "br-image-previews");
+
+    // 編集時: 既存画像。×で削除予定にし、もう一度押すと戻る
+    if (context === "edit" && mine && editDraft) {
+      const draft = editDraft;
+      for (const image of getReviewImages(mine)) {
+        const url = resolveImageUrl(image.url);
+        if (!url) continue;
+        const removed = image.id !== null && draft.removedImageIds.has(image.id);
+        const item = el(
+          "div",
+          removed ? "br-image-preview-item br-image-removed" : "br-image-preview-item",
+        );
+        const img = document.createElement("img");
+        img.className = "br-image-preview";
+        img.src = url;
+        img.alt = "添付済みの画像";
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        item.append(img);
+        if (image.id !== null) {
+          const imageId = image.id;
+          const toggleBtn = btn("br-image-remove", removed ? "戻す" : "×");
+          toggleBtn.setAttribute(
+            "aria-label",
+            removed ? "画像の削除を取り消す" : "この画像を削除する",
+          );
+          toggleBtn.addEventListener("click", () => {
+            if (!editDraft) return;
+            if (removed) {
+              // 新規追加後に戻すと上限を超える場合は受け付けない
+              const limitError = imageLimitError(currentImageCount("edit"), 1);
+              if (limitError) {
+                state.error = limitError;
+                renderList();
+                return;
+              }
+            }
+            editDraft = toggleRemovedImage(editDraft, imageId);
+            state.error = null;
+            renderList();
+          });
+          item.append(toggleBtn);
+        }
+        previews.append(item);
       }
     }
+
+    // 新規選択分
+    for (const entry of state.entries) {
+      const item = el("div", "br-image-preview-item");
+      const img = document.createElement("img");
+      img.className = "br-image-preview";
+      img.src = entry.previewUrl;
+      img.alt = "添付する画像のプレビュー";
+      item.append(img);
+      if (entry.prepared.compressed) {
+        item.append(el("span", "br-image-note", "圧縮済み"));
+      }
+      const removeBtn = btn("br-image-remove", "×");
+      removeBtn.setAttribute("aria-label", "この画像を外す");
+      removeBtn.addEventListener("click", () => {
+        URL.revokeObjectURL(entry.previewUrl);
+        state.entries = state.entries.filter((e) => e.key !== entry.key);
+        state.error = null;
+        rerenderImageContext(context);
+      });
+      item.append(removeBtn);
+      previews.append(item);
+    }
+
+    if (previews.childElementCount > 0) wrap.append(previews);
     return wrap;
   }
 
-  function renderForm(): void {
-    formArea.replaceChildren();
-
-    if (!authLoaded) {
-      formArea.append(el("div", "br-form-note", "ログイン状態を確認中…"));
-      return;
-    }
-    if (!currentUser) {
-      // 未ログインは閲覧のみ。投稿フォームは出さず、ログイン画面への導線だけ出す
-      const note = el(
-        "div",
-        "br-login-note",
-        "レビューの投稿には Discord ログインが必要です。",
-      );
-      const loginBtn = btn("br-button br-login-btn", "Discordでログイン");
-      loginBtn.addEventListener("click", () => void doLogin(loginBtn));
-      formArea.append(note, loginBtn);
-      return;
-    }
-
-    const titleText =
-      editing ? "レビューを編集" : mine ? "あなたのレビューを更新" : "レビューを投稿";
-    const title = el("div", "br-form-title", titleText);
-
-    if (mine && !editing) {
-      title.append(el("span", "br-form-note", "編集 / 削除 は下のフォームから行えます"));
-    }
-
-    // 星の選択
-    const starsRow = el("div", "br-star-input");
+  /** 星の選択UI (投稿・編集で共用) */
+  function buildStarInput(
+    rating: number,
+    onSelect: (rating: number) => void,
+  ): { element: HTMLElement; paint: (rating: number) => void } {
+    const wrap = el("span", "br-star-wrap");
+    const starsRow = el("span", "br-star-input");
+    const ratingLabel = el("span", "br-rating-label", rating === 0 ? "評価" : `${rating}/5`);
+    const paint = (value: number): void => {
+      starsRow
+        .querySelectorAll<HTMLButtonElement>(".br-star")
+        .forEach((b, i) => b.classList.toggle("br-star-on", i < value));
+      ratingLabel.textContent = value === 0 ? "評価" : `${value}/5`;
+    };
     for (let r = 1; r <= 5; r++) {
       const starBtn = btn("br-star", "★");
       starBtn.setAttribute("aria-label", `${r}つ星で評価`);
       starBtn.addEventListener("click", () => {
-        selectedRating = r;
-        paintStars();
-        updateSubmitState();
+        paint(r);
+        onSelect(r);
       });
       starsRow.append(starBtn);
     }
-    function paintStars(): void {
-      const buttons = starsRow.querySelectorAll<HTMLButtonElement>(".br-star");
-      buttons.forEach((b, i) => {
-        b.classList.toggle("br-star-on", i < selectedRating);
-      });
-      ratingLabel.textContent = selectedRating === 0 ? "評価を選択" : `${selectedRating}/5`;
-    }
-    const ratingLabel = el("span", "br-rating-label", selectedRating === 0 ? "評価を選択" : `${selectedRating}/5`);
+    wrap.append(starsRow, ratingLabel);
+    paint(rating);
+    return { element: wrap, paint };
+  }
 
+  /** 本文テキストボックス + 文字数 (投稿・編集で共用) */
+  function buildBodyInput(
+    initial: string,
+    onInput: (value: string) => void,
+  ): { element: HTMLElement; textarea: HTMLTextAreaElement } {
+    const wrap = el("div", "br-body-input");
     const textarea = el("textarea", "br-textarea") as HTMLTextAreaElement;
-    textarea.value = draftBody ?? (editing && mine ? mine.body : "");
+    textarea.value = initial;
     textarea.rows = 4;
     textarea.maxLength = 2000;
-    textarea.placeholder = "レビュー本文（1〜2000文字）";
+    textarea.placeholder = "レビュー本文";
     textarea.setAttribute("aria-label", "レビュー本文");
-
-    const counter = el("div", "br-counter", `${textarea.value.length} 文字`);
+    const counter = el("div", "br-counter", `${initial.length} / 2000`);
     textarea.addEventListener("input", () => {
-      draftBody = textarea.value;
-      counter.textContent = `${textarea.value.length} 文字`;
+      counter.textContent = `${textarea.value.length} / 2000`;
+      onInput(textarea.value);
+    });
+    wrap.append(textarea, counter);
+    return { element: wrap, textarea };
+  }
+
+  // ---- インライン編集 ----
+
+  function startInlineEditFor(review: ApiReview): void {
+    editDraft = startInlineEdit(review);
+    clearImageState(editImages);
+    renderList();
+  }
+
+  function cancelInlineEdit(): void {
+    editDraft = null;
+    clearImageState(editImages);
+  }
+
+  function buildInlineEditor(review: ApiReview, draft: InlineEditDraft): HTMLElement {
+    const wrap = el("div", "br-inline-editor");
+    const saveBtn = btn("br-button br-submit", "保存");
+    const cancelBtn = btn("br-link", "キャンセル");
+
+    const updateSaveState = (): void => {
+      saveBtn.disabled = !(
+        editDraft !== null &&
+        editDraft.rating >= 1 &&
+        isValidReviewBody(editDraft.body) &&
+        currentImageCount("edit") <= MAX_REVIEW_IMAGES &&
+        !editImages.processing &&
+        !editImages.error
+      );
+    };
+
+    const starInput = buildStarInput(draft.rating, (rating) => {
+      if (editDraft) editDraft = { ...editDraft, rating };
+      updateSaveState();
+    });
+    const bodyInput = buildBodyInput(draft.body, (value) => {
+      if (editDraft) editDraft = { ...editDraft, body: value };
+      updateSaveState();
+    });
+
+    cancelBtn.addEventListener("click", () => {
+      cancelInlineEdit();
+      renderList();
+    });
+
+    saveBtn.addEventListener("click", async () => {
+      if (!mine || !editDraft) return;
+      if (editDraft.rating < 1 || !isValidReviewBody(editDraft.body)) return;
+      if (editImages.processing || editImages.error) return;
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      clearStatus();
+      try {
+        const existing: ApiReviewImage[] = Array.isArray(mine.images) ? mine.images : [];
+        const res = await api.patch(review.id, {
+          rating: editDraft.rating,
+          body: editDraft.body,
+          keepImageIds: buildKeepImageIds(existing, editDraft.removedImageIds),
+          images: editImages.entries.map((entry) => entry.prepared.file),
+        });
+        if (res.ok) {
+          cancelInlineEdit();
+          renderList();
+        } else {
+          saveBtn.disabled = false;
+          cancelBtn.disabled = false;
+        }
+        handleMutation(res, "レビューを更新しました");
+      } catch (e) {
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+        setStatus(asMessage(e), true);
+      }
+    });
+
+    const actions = el("div", "br-actions");
+    actions.append(saveBtn, cancelBtn);
+    wrap.append(starInput.element, bodyInput.element, buildImageField("edit"), actions);
+    updateSaveState();
+    return wrap;
+  }
+
+  /** 投稿フォーム。ログイン中かつ未投稿のときだけ出す */
+  function renderForm(): void {
+    formArea.replaceChildren();
+
+    if (
+      !authLoaded ||
+      !reviewsLoaded ||
+      !shouldShowPostForm({ loggedIn: currentUser !== null, mine, isShop })
+    ) {
+      return;
+    }
+
+    const title = el("div", "br-form-title", "レビューを投稿");
+    const submit = btn("br-button br-submit", "投稿する");
+
+    const updateSubmitState = (): void => {
+      submit.disabled = !(
+        selectedRating >= 1 &&
+        isValidReviewBody(draftBody ?? "") &&
+        !postImages.processing &&
+        !postImages.error
+      );
+    };
+
+    const starInput = buildStarInput(selectedRating, (rating) => {
+      selectedRating = rating;
+      updateSubmitState();
+    });
+    const bodyInput = buildBodyInput(draftBody ?? "", (value) => {
+      draftBody = value;
       updateSubmitState();
     });
 
-    const submit = btn("br-button br-submit", mine && !editing ? "更新する" : "投稿する");
-    function updateSubmitState(): void {
-      submit.disabled = !(
-        selectedRating >= 1 &&
-        isValidReviewBody(textarea.value) &&
-        !imageProcessing &&
-        !imageError
-      );
-    }
-
-    const cancelBtn = btn("br-link", "キャンセル");
-    cancelBtn.addEventListener("click", () => {
-      editing = false;
-      selectedRating = 0;
-      draftBody = null;
-      removeExistingImage = false;
-      clearImageSelection();
-      renderForm();
-    });
-
-    const notice = el(
-      "div",
-      "br-notice",
-      "投稿の禁止事項: 有料アセットの中身の転載、誹謗中傷・スパムなどの投稿はできません。違反や報告が多いレビューは自動的に非表示になります。",
-    );
-    const disclaimer = el(
-      "div",
-      "br-disclaimer",
-      "このレビューは当拡張のサーバーにのみ保存されます (BOOTH へは送信しません)。投稿には表示名とアイコンが表示されます。",
-    );
-
-    const actions = el("div", "br-actions");
-    actions.append(submit);
-    if (mine) actions.append(cancelBtn);
-
     submit.addEventListener("click", async () => {
-      const body = textarea.value;
+      const body = draftBody ?? "";
       if (selectedRating < 1 || !isValidReviewBody(body)) return;
-      if (imageProcessing || imageError) return;
-      if (!(await promptLogin("投稿"))) return;
+      if (postImages.processing || postImages.error) return;
       submit.disabled = true;
       clearStatus();
       try {
-        const image = preparedImage?.file ?? null;
-        // 既存レビューがある場合は編集・更新とも PATCH で送る
-        // (画像を指定しなければ現在の画像が残る)
-        const res = mine
-          ? await api.patch(mine.id, {
-              rating: selectedRating,
-              body,
-              shop: getShop?.() ?? null,
-              image,
-              removeImage: removeExistingImage,
-            })
-          : await api.post(itemId, {
-              rating: selectedRating,
-              body,
-              shop: getShop?.() ?? null,
-              image,
-            });
+        const res = await api.post(itemId, {
+          rating: selectedRating,
+          body,
+          shop: getShop?.() ?? null,
+          images: postImages.entries.map((entry) => entry.prepared.file),
+        });
         if (res.ok) {
-          editing = false;
           selectedRating = 0;
           draftBody = null;
-          removeExistingImage = false;
-          clearImageSelection();
+          clearImageState(postImages);
+          // 投稿済みになるのでフォームは消え、自分のレビューが先頭に固定される
+          formArea.replaceChildren();
+        } else {
+          submit.disabled = false;
         }
-        handleMutation(
-          res,
-          editing || mine ? "レビューを更新しました" : "レビューを投稿しました",
-        );
+        handleMutation(res, "レビューを投稿しました");
       } catch (e) {
         submit.disabled = false;
         setStatus(asMessage(e), true);
       }
     });
 
-    // 自分のレビューに対する編集・削除ボタン (フォーム上部)
-    if (mine) {
-      const mineBar = el("div", "br-mine-bar");
-      mineBar.append(el("span", "br-mine-label", `あなたのレビュー: ${stars(mine.rating)}`));
-      const editBtn = btn("br-link", "編集");
-      editBtn.addEventListener("click", () => {
-        editing = true;
-        selectedRating = mine!.rating;
-        draftBody = mine!.body;
-        removeExistingImage = false;
-        clearImageSelection();
-        renderForm();
-      });
-      const deleteBtn = btn("br-link", "削除");
-      deleteBtn.addEventListener("click", async () => {
-        if (!confirm("レビューを削除しますか?")) return;
-        clearStatus();
-        try {
-          const res = await api.remove(mine!.id);
-          if (res.ok) {
-            editing = false;
-            selectedRating = 0;
-            draftBody = null;
-            removeExistingImage = false;
-            clearImageSelection();
-          }
-          handleMutation(res, "レビューを削除しました");
-        } catch (e) {
-          setStatus(asMessage(e), true);
-        }
-      });
-      mineBar.append(editBtn, deleteBtn);
-      formArea.append(mineBar);
-    }
-
+    const actions = el("div", "br-actions");
+    actions.append(submit);
     formArea.append(
       title,
-      starsRow,
-      ratingLabel,
-      textarea,
-      counter,
-      buildImageField(),
+      starInput.element,
+      bodyInput.element,
+      buildImageField("post"),
       actions,
-      notice,
-      disclaimer,
     );
-    paintStars();
     updateSubmitState();
   }
 
   void (async () => {
     await loadAuth();
-    await refresh({ resetPage: true, reloadMine: true });
+    await refresh({ resetPage: true });
   })();
 
   return {
     destroy(): void {
       destroyed = true;
-      if (imagePreviewUrl) {
-        URL.revokeObjectURL(imagePreviewUrl);
-        imagePreviewUrl = null;
-      }
+      clearImageState(postImages);
+      clearImageState(editImages);
       if (shadowRoot.host.isConnected && shadowRoot.host.id === "boothreview-panel-host") {
         shadowRoot.host.remove();
       }
@@ -1060,19 +1192,36 @@ const PANEL_CSS = `
   .br-list { list-style: none; margin: 0; padding: 0; }
   .br-item { border-top: 1px solid #eee; padding: 10px 0; }
   .br-item:first-child { border-top: none; }
+  .br-item-mine {
+    background: #f0f6fb;
+    border: 1px solid #d7e9f5;
+    border-radius: 6px;
+    padding: 10px;
+    margin-bottom: 4px;
+  }
+  .br-mine-badge {
+    color: #005a9e;
+    background: #e8f3fb;
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .br-inline-editor { margin-top: 6px; }
   .br-item-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .br-stars { color: #e8a013; letter-spacing: 2px; font-weight: 600; white-space: nowrap; }
   .br-date { color: #777; font-size: 12px; }
   .br-author { display: inline-flex; gap: 6px; align-items: center; min-width: 0; }
   .br-author-name { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
   .br-body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
-  .br-review-image-link { display: inline-block; margin: 4px 0; }
+  .br-review-images { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0; }
+  .br-review-image-link { display: inline-block; }
   .br-review-image {
     display: block;
-    max-width: min(240px, 100%);
-    max-height: 180px;
-    width: auto;
-    height: auto;
+    width: 160px;
+    max-width: 100%;
+    height: 120px;
+    object-fit: cover;
     border: 1px solid #e0e0e0;
     border-radius: 6px;
     background: #fff;
@@ -1122,10 +1271,10 @@ const PANEL_CSS = `
   .br-reaction-option { border-color: transparent; padding: 2px 7px; font-size: 15px; }
   .br-reaction-option.br-reaction-chip-on { border-color: #0074c8; }
   .br-item-foot { display: flex; justify-content: flex-end; gap: 12px; align-items: center; }
+  .br-form:empty { display: none; }
   .br-form { margin-top: 10px; border-top: 1px solid #eee; padding-top: 10px; }
   .br-form-title { font-weight: 600; margin-bottom: 6px; }
-  .br-form-note { color: #888; font-size: 12px; margin-left: 8px; font-weight: 400; }
-  .br-login-note { color: #555; margin-bottom: 8px; }
+  .br-star-wrap { display: inline-flex; align-items: center; }
   .br-star-input { display: inline-flex; gap: 2px; vertical-align: middle; }
   .br-star { font-size: 20px; cursor: pointer; color: #bbb; background: none; border: none; padding: 0 2px; line-height: 1; }
   .br-star-on { color: #e8a013; }
@@ -1154,34 +1303,46 @@ const PANEL_CSS = `
     border-radius: 6px;
   }
   .br-file-input { font: inherit; font-size: 13px; max-width: 100%; }
-  .br-image-preview-wrap { margin-top: 8px; }
+  .br-image-error-row { display: flex; gap: 4px; align-items: center; }
+  .br-image-previews { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .br-image-preview-item { position: relative; }
   .br-image-preview {
     display: block;
-    max-width: min(240px, 100%);
-    max-height: 180px;
-    width: auto;
-    height: auto;
+    width: 120px;
+    max-width: 100%;
+    height: 90px;
+    object-fit: cover;
     border: 1px solid #ddd;
     border-radius: 6px;
     background: #fff;
   }
-  .br-image-note { color: #555; font-size: 12px; margin-top: 4px; }
-  .br-image-note-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .br-image-removed .br-image-preview { opacity: .35; }
+  .br-image-remove {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    background: rgba(255, 255, 255, .92);
+    border: 1px solid #ddd;
+    border-radius: 999px;
+    color: #333;
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+    line-height: 1.4;
+    padding: 0 7px;
+  }
+  .br-image-note {
+    position: absolute;
+    left: 4px;
+    bottom: 4px;
+    background: rgba(255, 255, 255, .92);
+    border-radius: 4px;
+    color: #555;
+    font-size: 11px;
+    padding: 0 4px;
+  }
   .br-more { text-align: center; margin: 6px 0; }
   .br-actions { display: flex; gap: 12px; align-items: center; margin-top: 10px; }
-  .br-notice, .br-disclaimer { color: #777; font-size: 12px; margin-top: 8px; }
-  .br-disclaimer { margin-top: 4px; }
-  .br-mine-bar {
-    display: flex;
-    gap: 10px;
-    align-items: center;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
-    background: #f0f6fb;
-    border-radius: 6px;
-    padding: 6px 8px;
-  }
-  .br-mine-label { font-size: 13px; }
   .br-status-area { margin-top: 4px; }
   .br-status { min-height: 18px; font-size: 13px; }
   .br-status.br-error, .br-error { color: #b3261e; }
@@ -1213,6 +1374,9 @@ const PANEL_CSS = `
   .br-profile-title { font-weight: 600; border-top: 1px solid #eee; padding-top: 10px; }
   .br-profile .br-button-sub { margin-top: 10px; }
   .br-profile-loading { color: #777; }
+  .br-footer { display: flex; justify-content: flex-end; margin-top: 8px; }
+  .br-privacy-link { color: #777; font-size: 12px; text-decoration: none; }
+  .br-privacy-link:hover { text-decoration: underline; }
   .br-root :focus-visible { outline: 2px solid #0074c8; outline-offset: 1px; }
 `;
 

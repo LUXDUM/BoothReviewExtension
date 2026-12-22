@@ -63,12 +63,13 @@ describe("api display name / reactions", () => {
 });
 
 describe("api post / patch multipart", () => {
-  it("sends rating, body, shop and the image as a serialized multipart payload", async () => {
+  it("sends rating, body, shop and multiple images as a serialized multipart payload", async () => {
     const sent = captureMessages({ review: { id: 1 } });
-    const image = new File([new Uint8Array([9, 8, 7])], "shot.webp", {
-      type: "image/webp",
-    });
-    await api.post(123, { rating: 5, body: "良い", shop: "example", image });
+    const images = [
+      new File([new Uint8Array([9, 8, 7])], "a.webp", { type: "image/webp" }),
+      new File([new Uint8Array([1])], "b.png", { type: "image/png" }),
+    ];
+    await api.post(123, { rating: 5, body: "良い", shop: "example", images });
     expect(sent[0]?.method).toBe("POST");
     expect(sent[0]?.path).toBe("/v1/items/123/reviews");
     expect(sent[0]?.body).toBeUndefined();
@@ -77,30 +78,43 @@ describe("api post / patch multipart", () => {
       body: "良い",
       shop: "example",
     });
-    expect(sent[0]?.multipart?.file?.name).toBe("image");
-    expect(sent[0]?.multipart?.file?.filename).toBe("shot.webp");
-    expect(sent[0]?.multipart?.file?.contentType).toBe("image/webp");
-    expect(atob(sent[0]?.multipart?.file?.dataBase64 ?? "")).toBe("\x09\x08\x07");
+    expect(sent[0]?.multipart?.files?.map((f) => f.name)).toEqual(["image", "image"]);
+    expect(sent[0]?.multipart?.files?.map((f) => f.filename)).toEqual([
+      "a.webp",
+      "b.png",
+    ]);
+    expect(sent[0]?.multipart?.files?.[0]?.contentType).toBe("image/webp");
+    expect(atob(sent[0]?.multipart?.files?.[0]?.dataBase64 ?? "")).toBe("\x09\x08\x07");
   });
 
-  it("sends removeImage on patch when no replacement image is given", async () => {
+  it("sends keepImageIds and new images on patch", async () => {
     const sent = captureMessages({ review: { id: 1 } });
-    await api.patch(42, { rating: 4, body: "更新", removeImage: true });
+    const images = [new File(["x"], "new.png", { type: "image/png" })];
+    await api.patch(42, { rating: 4, body: "更新", keepImageIds: "10,12", images });
     expect(sent[0]?.method).toBe("PATCH");
     expect(sent[0]?.path).toBe("/v1/reviews/42");
     expect(sent[0]?.multipart?.fields).toEqual({
       rating: "4",
       body: "更新",
-      removeImage: "true",
+      keepImageIds: "10,12",
     });
-    expect(sent[0]?.multipart?.file).toBeUndefined();
+    expect(sent[0]?.multipart?.files?.map((f) => f.filename)).toEqual(["new.png"]);
   });
 
-  it("does not send removeImage when a replacement image is given", async () => {
+  it("sends an empty keepImageIds to delete all existing images", async () => {
     const sent = captureMessages({ review: { id: 1 } });
-    const image = new File(["x"], "new.png", { type: "image/png" });
-    await api.patch(42, { rating: 4, body: "更新", image, removeImage: true });
-    expect(sent[0]?.multipart?.fields.removeImage).toBeUndefined();
-    expect(sent[0]?.multipart?.file?.filename).toBe("new.png");
+    await api.patch(42, { rating: 4, body: "更新", keepImageIds: "" });
+    expect(sent[0]?.multipart?.fields).toEqual({
+      rating: "4",
+      body: "更新",
+      keepImageIds: "",
+    });
+    expect(sent[0]?.multipart?.files).toBeUndefined();
+  });
+
+  it("omits keepImageIds when not given (server keeps all existing images)", async () => {
+    const sent = captureMessages({ review: { id: 1 } });
+    await api.patch(42, { rating: 4, body: "更新" });
+    expect(sent[0]?.multipart?.fields.keepImageIds).toBeUndefined();
   });
 });
